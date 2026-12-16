@@ -1,0 +1,42 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24 },
+  "configurePresets": [
+    {
+      "name": "morgoth-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_EXTENSIONS": "OFF",
+        "LICH_BUILD_TESTS": "ON",
+        "LICH_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "morgoth-cuda-release",
+      "inherits": "morgoth-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "morgoth-cpu-release",
+      "inherits": "morgoth-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "morgoth-cpu-debug",
+      "inherits": "morgoth-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "morgoth-cuda-release", "configurePreset": "morgoth-cuda-release" },
+    { "name": "morgoth-cpu-release", "configurePreset": "morgoth-cpu-release" },
+    { "name": "morgoth-cpu-debug", "configurePreset": "morgoth-cpu-debug" }
+  ],
+  "testPresets": [
+    { "name": "morgoth-cuda-release", "configurePreset": "morgoth-cuda-release", "output": { "outputOnFailure": true } },
+    { "name": "morgoth-cpu-release", "configurePreset": "morgoth-cpu-release", "output": { "outputOnFailure": true } },
+    { "name": "morgoth-cpu-debug", "configurePreset": "morgoth-cpu-debug", "output": { "outputOnFailure": true } }
+  ]
+}

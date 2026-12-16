@@ -1,0 +1,11 @@
+/build/
+/CMakeUserPresets.json
+/.vs/
+/.vscode/
+*.log
+
+# Private project specification and agent context: never stage for GitHub.
+/docs/
+/AGENTS.md
+/README.md
+*.md
