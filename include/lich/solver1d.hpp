@@ -14,6 +14,7 @@ using srhd::GammaLaw;
 using srhd::Primitive;
 
 enum class Boundary : int { periodic, outflow };
+enum class Method : int { first_order, plm_ssprk2 };
 enum class Status : int {
   ok, invalid_configuration, invalid_initial_state, physics_failure,
   invalid_timestep
@@ -23,6 +24,7 @@ struct Failure {
   Status status = Status::ok;
   srhd::Status physics = srhd::Status::ok;
   int index = -1;
+  int stage = 0;
 };
 
 struct Totals {
@@ -40,6 +42,45 @@ struct FaceFlux {
   srhd::Status status;
   Conserved value;
 };
+
+struct PrimitiveSlope {
+  Real rho, vx, vy, vz, p;
+};
+
+// R5, piecewise-linear reconstruction: componentwise minmod on primitive data.
+KOKKOS_INLINE_FUNCTION
+Real minmod(Real left, Real right) {
+  if (left > 0.0 && right > 0.0) return left < right ? left : right;
+  if (left < 0.0 && right < 0.0) return left > right ? left : right;
+  return 0.0;
+}
+
+KOKKOS_INLINE_FUNCTION
+PrimitiveSlope limited_slope(Primitive left, Primitive center, Primitive right) {
+  return {minmod(center.rho - left.rho, right.rho - center.rho),
+          minmod(center.vx - left.vx, right.vx - center.vx),
+          minmod(center.vy - left.vy, right.vy - center.vy),
+          minmod(center.vz - left.vz, right.vz - center.vz),
+          minmod(center.p - left.p, right.p - center.p)};
+}
+
+KOKKOS_INLINE_FUNCTION
+Primitive reconstructed(Primitive center, PrimitiveSlope slope, Real half_sign) {
+  return {center.rho + half_sign * slope.rho,
+          center.vx + half_sign * slope.vx,
+          center.vy + half_sign * slope.vy,
+          center.vz + half_sign * slope.vz,
+          center.p + half_sign * slope.p};
+}
+
+KOKKOS_INLINE_FUNCTION
+Conserved ssprk2_average(Conserved original, Conserved euler_second) {
+  return {0.5 * original.D + 0.5 * euler_second.D,
+          0.5 * original.Sx + 0.5 * euler_second.Sx,
+          0.5 * original.Sy + 0.5 * euler_second.Sy,
+          0.5 * original.Sz + 0.5 * euler_second.Sz,
+          0.5 * original.tau + 0.5 * euler_second.tau};
+}
 
 // R4 section 3.6: HLL/HLLE flux, with all three M2 momentum components.
 KOKKOS_INLINE_FUNCTION
@@ -79,14 +120,18 @@ FaceFlux hlle(Conserved left, Conserved right, GammaLaw eos) {
 
 class Solver {
  public:
-  Solver(int n, Real x0, Real x1, GammaLaw eos, Boundary boundary, Real cfl = 0.4)
+  Solver(int n, Real x0, Real x1, GammaLaw eos, Boundary boundary, Real cfl = 0.4,
+         Method method = Method::first_order)
       : n_(n), x0_(x0), dx_(n > 0 ? (x1 - x0) / n : 0), eos_(eos),
-        boundary_(boundary), cfl_(cfl),
+        boundary_(boundary), cfl_(cfl), method_(method),
         cells_("cells", n > 0 ? n + 2 : 0), next_("next", n > 0 ? n + 2 : 0),
         faces_("faces", n > 0 ? n + 1 : 0),
         cell_status_("cell_status", n > 0 ? n + 2 : 0),
         face_status_("face_status", n > 0 ? n + 1 : 0),
-        speeds_("speeds", n > 0 ? n : 0) {}
+        speeds_("speeds", n > 0 ? n : 0),
+        final_("final", n > 0 && method == Method::plm_ssprk2 ? n + 2 : 0),
+        primitives_("primitives", n > 0 && method == Method::plm_ssprk2 ? n + 2 : 0),
+        slopes_("slopes", n > 0 && method == Method::plm_ssprk2 ? n + 2 : 0) {}
 
   int size() const { return n_; }
   Real dx() const { return dx_; }
@@ -96,6 +141,7 @@ class Solver {
     loaded_ = false;
     if (n_ < 2 || !(dx_ > 0 && std::isfinite(dx_)) ||
         !srhd::valid_eos(eos_) || !(cfl_ > 0 && cfl_ <= 0.4 && std::isfinite(cfl_)) ||
+        (method_ != Method::first_order && method_ != Method::plm_ssprk2) ||
         initial.size() != static_cast<std::size_t>(n_))
       return {Status::invalid_configuration, srhd::Status::ok, -1};
     auto host = Kokkos::create_mirror_view(cells_);
@@ -109,6 +155,7 @@ class Solver {
     host(n_ + 1) = host(boundary_ == Boundary::periodic ? 1 : n_);
     Kokkos::deep_copy(cells_, host);
     Kokkos::deep_copy(next_, host);
+    if (method_ == Method::plm_ssprk2) Kokkos::deep_copy(final_, host);
     loaded_ = true;
     return {};
   }
@@ -134,6 +181,7 @@ class Solver {
   }
 
   Step advance(Real remaining) {
+    if (method_ == Method::plm_ssprk2) return advance_plm(remaining);
     Step step{};
     if (!loaded_ || !(remaining > 0 && std::isfinite(remaining))) {
       step.failure.status = Status::invalid_timestep;
@@ -231,16 +279,183 @@ class Solver {
   }
 
  private:
+  Failure inspect_cell_status(int count, int stage) const {
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, cell_status_);
+    for (int i = 0; i < count; ++i) if (host(i) != 0)
+      return {Status::physics_failure, static_cast<srhd::Status>(host(i)), i, stage};
+    return {};
+  }
+
+  Failure inspect_face_status(int stage) const {
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, face_status_);
+    for (int i = 0; i <= n_; ++i) if (host(i) != 0)
+      return {Status::physics_failure, static_cast<srhd::Status>(host(i)), i, stage};
+    return {};
+  }
+
+  // Reapply boundaries, recover cell primitives, limit slopes, and build
+  // one shared HLLE flux at each face of the current SSPRK2 stage.
+  Failure plm_faces(Kokkos::View<Conserved*, MemorySpace> input, int stage) {
+    const int n = n_;
+    const int periodic = boundary_ == Boundary::periodic ? 1 : 0;
+    const GammaLaw eos = eos_;
+    auto primitive = primitives_;
+    auto slope = slopes_;
+    auto cell_status = cell_status_;
+    auto face_status = face_status_;
+    auto faces = faces_;
+    Kokkos::parallel_for("plm_boundary", Kokkos::RangePolicy<ExecutionSpace>(0, 2),
+                         KOKKOS_LAMBDA(int side) {
+      if (side == 0) input(0) = input(periodic ? n : 1);
+      else input(n + 1) = input(periodic ? 1 : n);
+    });
+    Kokkos::parallel_for("plm_recover", Kokkos::RangePolicy<ExecutionSpace>(0, n + 2),
+                         KOKKOS_LAMBDA(int i) {
+      const auto result = srhd::recover(input(i), eos);
+      cell_status(i) = static_cast<int>(result.status);
+      if (result.status == srhd::Status::ok) primitive(i) = result.value;
+    });
+    Failure failure = inspect_cell_status(n + 2, stage);
+    if (failure.status != Status::ok) return failure;
+    Kokkos::parallel_for("plm_slopes", Kokkos::RangePolicy<ExecutionSpace>(1, n + 1),
+                         KOKKOS_LAMBDA(int i) {
+      slope(i) = limited_slope(primitive(i - 1), primitive(i), primitive(i + 1));
+    });
+    Kokkos::parallel_for("plm_faces", Kokkos::RangePolicy<ExecutionSpace>(0, n + 1),
+                         KOKKOS_LAMBDA(int i) {
+      const PrimitiveSlope zero{0, 0, 0, 0, 0};
+      const PrimitiveSlope left_slope = i == 0
+          ? (periodic ? slope(n) : zero) : slope(i);
+      const PrimitiveSlope right_slope = i == n
+          ? (periodic ? slope(1) : zero) : slope(i + 1);
+      const Primitive left = reconstructed(primitive(i), left_slope, 0.5);
+      const Primitive right = reconstructed(primitive(i + 1), right_slope, -0.5);
+      const auto ul = srhd::to_conserved(left, eos);
+      if (ul.status != srhd::Status::ok) {
+        face_status(i) = static_cast<int>(ul.status); return;
+      }
+      const auto ur = srhd::to_conserved(right, eos);
+      if (ur.status != srhd::Status::ok) {
+        face_status(i) = static_cast<int>(ur.status); return;
+      }
+      const auto flux = hlle(ul.value, ur.value, eos);
+      face_status(i) = static_cast<int>(flux.status);
+      if (flux.status == srhd::Status::ok) faces(i) = flux.value;
+    });
+    return inspect_face_status(stage);
+  }
+
+  Totals face_difference() const {
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, faces_);
+    const Conserved left = host(0), right = host(n_);
+    return {right.D - left.D, right.Sx - left.Sx, right.Sy - left.Sy,
+            right.Sz - left.Sz, right.tau - left.tau};
+  }
+
+  Step advance_plm(Real remaining) {
+    Step step{};
+    if (!loaded_ || !(remaining > 0 && std::isfinite(remaining))) {
+      step.failure.status = Status::invalid_timestep;
+      return step;
+    }
+    step.before = totals();
+    step.failure = plm_faces(cells_, 0);
+    if (step.failure.status != Status::ok) return step;
+    const int n = n_;
+    const GammaLaw eos = eos_;
+    auto primitive = primitives_;
+    auto speed = speeds_;
+    auto cell_status = cell_status_;
+    Kokkos::parallel_for("plm_cfl", Kokkos::RangePolicy<ExecutionSpace>(0, n),
+                         KOKKOS_LAMBDA(int i) {
+      const auto wave = srhd::characteristic_speeds(primitive(i + 1), eos, 0);
+      cell_status(i) = static_cast<int>(wave.status);
+      if (wave.status == srhd::Status::ok) {
+        const Real minus = Kokkos::fabs(wave.value.minus);
+        const Real plus = Kokkos::fabs(wave.value.plus);
+        speed(i) = minus > plus ? minus : plus;
+      }
+    });
+    step.failure = inspect_cell_status(n, 0);
+    if (step.failure.status != Status::ok) return step;
+    auto speed_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, speeds_);
+    for (int i = 0; i < n; ++i) {
+      if (!(speed_host(i) > 0 && std::isfinite(speed_host(i)))) {
+        step.failure = {Status::invalid_timestep, srhd::Status::arithmetic_failure, i, 0};
+        return step;
+      }
+      step.max_speed = std::max(step.max_speed, speed_host(i));
+    }
+    step.dt = std::min(remaining, cfl_ * dx_ / step.max_speed);
+    if (!(step.dt > 0 && std::isfinite(step.dt))) {
+      step.failure.status = Status::invalid_timestep;
+      return step;
+    }
+    const Totals first_edges = face_difference();
+    auto original = cells_;
+    auto stage1 = next_;
+    auto final = final_;
+    auto faces = faces_;
+    const Real ratio = step.dt / dx_;
+    Kokkos::parallel_for("plm_stage1", Kokkos::RangePolicy<ExecutionSpace>(0, n),
+                         KOKKOS_LAMBDA(int i) {
+      const Conserved u = original(i + 1);
+      const Conserved f0 = faces(i), f1 = faces(i + 1);
+      const Conserved updated{u.D - ratio * (f1.D - f0.D),
+                              u.Sx - ratio * (f1.Sx - f0.Sx),
+                              u.Sy - ratio * (f1.Sy - f0.Sy),
+                              u.Sz - ratio * (f1.Sz - f0.Sz),
+                              u.tau - ratio * (f1.tau - f0.tau)};
+      const auto recovered = srhd::recover(updated, eos);
+      cell_status(i) = static_cast<int>(recovered.status);
+      if (recovered.status == srhd::Status::ok) stage1(i + 1) = updated;
+    });
+    step.failure = inspect_cell_status(n, 1);
+    if (step.failure.status != Status::ok) return step;
+    step.failure = plm_faces(next_, 1);
+    if (step.failure.status != Status::ok) return step;
+    const Totals second_edges = face_difference();
+    Kokkos::parallel_for("plm_stage2", Kokkos::RangePolicy<ExecutionSpace>(0, n),
+                         KOKKOS_LAMBDA(int i) {
+      const Conserved u = stage1(i + 1);
+      const Conserved f0 = faces(i), f1 = faces(i + 1);
+      const Conserved euler{u.D - ratio * (f1.D - f0.D),
+                            u.Sx - ratio * (f1.Sx - f0.Sx),
+                            u.Sy - ratio * (f1.Sy - f0.Sy),
+                            u.Sz - ratio * (f1.Sz - f0.Sz),
+                            u.tau - ratio * (f1.tau - f0.tau)};
+      const Conserved updated = ssprk2_average(original(i + 1), euler);
+      const auto recovered = srhd::recover(updated, eos);
+      cell_status(i) = static_cast<int>(recovered.status);
+      if (recovered.status == srhd::Status::ok) final(i + 1) = updated;
+    });
+    step.failure = inspect_cell_status(n, 2);
+    if (step.failure.status != Status::ok) return step;
+    const Real weight = -0.5 * step.dt;
+    step.boundary_change = {weight * (first_edges.D + second_edges.D),
+                            weight * (first_edges.Sx + second_edges.Sx),
+                            weight * (first_edges.Sy + second_edges.Sy),
+                            weight * (first_edges.Sz + second_edges.Sz),
+                            weight * (first_edges.tau + second_edges.tau)};
+    std::swap(cells_, final_);
+    step.after = totals();
+    return step;
+  }
+
   int n_;
   Real x0_, dx_;
   GammaLaw eos_;
   Boundary boundary_;
   Real cfl_;
+  Method method_;
   bool loaded_ = false;
   Kokkos::View<Conserved*, MemorySpace> cells_, next_;
   Kokkos::View<Conserved*, MemorySpace> faces_;
   Kokkos::View<int*, MemorySpace> cell_status_, face_status_;
   Kokkos::View<Real*, MemorySpace> speeds_;
+  Kokkos::View<Conserved*, MemorySpace> final_;
+  Kokkos::View<Primitive*, MemorySpace> primitives_;
+  Kokkos::View<PrimitiveSlope*, MemorySpace> slopes_;
 };
 
 }  // namespace lich::solver1d
