@@ -33,6 +33,8 @@ def read(path):
             raise ValueError(f"{path}: unexpected layout")
         if meta["timing"] != "solver_advance_host_inclusive":
             raise ValueError(f"{path}: timing protocol mismatch")
+        if meta["reconstruction"] not in {"primitive_velocity", "spatial_four_velocity"}:
+            raise ValueError(f"{path}: invalid reconstruction")
         times = []
         for trial in range(trials):
             index += 1
@@ -68,10 +70,13 @@ def main(cpu_path, cuda_path):
             raise ValueError("unexpected execution spaces")
         if c["meta"]["allocation_bytes"] != g["meta"]["allocation_bytes"]:
             raise ValueError("different solver allocation sizes")
+        if c["meta"]["reconstruction"] != g["meta"]["reconstruction"]:
+            raise ValueError("different reconstruction modes")
         c_sorted, g_sorted = sorted(c["times"]), sorted(g["times"])
         ctime, gtime = c_sorted[2], g_sorted[2]
         updates = n ** 3 * 5 / 1e6
-        print(f"M5 3D performance n={n} allocation_bytes={c['meta']['allocation_bytes']} "
+        print(f"M5 3D performance reconstruction={c['meta']['reconstruction']} "
+              f"n={n} allocation_bytes={c['meta']['allocation_bytes']} "
               f"cpu_min_med_max_s={c_sorted[0]:.9g},{ctime:.9g},{c_sorted[4]:.9g} "
               f"gpu_min_med_max_s={g_sorted[0]:.9g},{gtime:.9g},{g_sorted[4]:.9g} "
               f"cpu_median_mcups={updates / ctime:.9g} "

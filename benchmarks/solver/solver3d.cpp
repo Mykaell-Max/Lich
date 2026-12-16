@@ -10,12 +10,14 @@
 #include <vector>
 
 int main(int argc, char* argv[]) {
-  if (argc != 2) {
-    std::cerr << "usage: lich_solver3d_bench N (16, 32 or 64)\n";
+  if (argc != 2 && argc != 3) {
+    std::cerr << "usage: lich_solver3d_bench N (16, 32 or 64) [--four]\n";
     return 2;
   }
   const std::string requested = argv[1];
   if (requested != "16" && requested != "32" && requested != "64") return 2;
+  if (argc == 3 && std::string(argv[2]) != "--four") return 2;
+  const bool four = argc == 3;
   const int n = std::stoi(requested);
   constexpr int trials = 5, steps = 5;
   Kokkos::initialize(argc, argv);
@@ -24,6 +26,9 @@ int main(int argc, char* argv[]) {
     using lich::srhd::Primitive;
     using lich::solver3d::Boundary;
     using lich::solver3d::Solver;
+    using lich::solver3d::VelocityReconstruction;
+    const auto mode = four ? VelocityReconstruction::spatial_four_velocity :
+                             VelocityReconstruction::primitive_velocity;
     const std::array<Boundary, 6> periodic{
         Boundary::periodic, Boundary::periodic,
         Boundary::periodic, Boundary::periodic,
@@ -34,7 +39,7 @@ int main(int argc, char* argv[]) {
     std::size_t bytes = 0;
     std::array<std::size_t, 6> layout{};
     for (int trial = 0; trial < trials; ++trial) {
-      Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, {5.0 / 3.0}, periodic);
+      Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, {5.0 / 3.0}, periodic, 0.4, mode);
       bytes = solver.allocation_bytes();
       layout = solver.cell_layout();
       if (solver.load(initial).status != lich::solver3d::Status::ok) {
@@ -71,6 +76,7 @@ int main(int argc, char* argv[]) {
                 << " steps_per_trial=" << steps << " allocation_bytes=" << bytes
                 << " extents=" << layout[0] << ',' << layout[1] << ',' << layout[2]
                 << " strides=" << layout[3] << ',' << layout[4] << ',' << layout[5]
+                << " reconstruction=" << (four ? "spatial_four_velocity" : "primitive_velocity")
                 << " timing=solver_advance_host_inclusive\n";
       for (int trial = 0; trial < trials; ++trial)
         std::cout << "trial=" << trial << " seconds=" << seconds[trial]

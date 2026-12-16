@@ -17,6 +17,7 @@ using srhd::Primitive;
 using solver2d::Slope;
 
 enum class Boundary : int { periodic, outflow, reflecting };
+enum class VelocityReconstruction : int { primitive_velocity, spatial_four_velocity };
 enum class Status : int {
   ok, invalid_configuration, invalid_initial_state, physics_failure,
   invalid_timestep
@@ -48,6 +49,27 @@ struct Progress {
     return true;
   }
 };
+
+// R19 section 2.1 equation (3) and section 4.1: reconstruct u^i = W v^i.
+// The same Primitive-shaped record carries (rho,u^x,u^y,u^z,p) only inside
+// these reconstruction functions. M2 always receives physical three-velocity.
+KOKKOS_INLINE_FUNCTION
+Primitive to_reconstruction(Primitive p, VelocityReconstruction mode) {
+  if (mode == VelocityReconstruction::primitive_velocity) return p;
+  const Real v2 = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz;
+  const Real w = 1.0 / Kokkos::sqrt(1.0 - v2);
+  return {p.rho, w * p.vx, w * p.vy, w * p.vz, p.p};
+}
+
+KOKKOS_INLINE_FUNCTION
+Primitive from_reconstruction(Primitive q, VelocityReconstruction mode) {
+  if (mode == VelocityReconstruction::primitive_velocity) return q;
+  const Real u2 = q.vx * q.vx + q.vy * q.vy + q.vz * q.vz;
+  if (!Kokkos::isfinite(u2) || !(u2 >= 0))
+    return q;  // Preserve invalid data for the existing M2 face-state rejection.
+  const Real divisor = Kokkos::sqrt(1.0 + u2);
+  return {q.rho, q.vx / divisor, q.vy / divisor, q.vz / divisor, q.p};
+}
 
 KOKKOS_INLINE_FUNCTION
 Conserved flip_normal(Conserved u, int axis) {
@@ -96,12 +118,13 @@ class Solver {
  public:
   Solver(int nx, int ny, int nz,
          Real x0, Real x1, Real y0, Real y1, Real z0, Real z1,
-         GammaLaw eos, std::array<Boundary, 6> boundary, Real cfl = 0.4)
+         GammaLaw eos, std::array<Boundary, 6> boundary, Real cfl = 0.4,
+         VelocityReconstruction reconstruction = VelocityReconstruction::primitive_velocity)
       : nx_(nx), ny_(ny), nz_(nz),
         dx_(nx > 0 ? (x1 - x0) / nx : 0),
         dy_(ny > 0 ? (y1 - y0) / ny : 0),
         dz_(nz > 0 ? (z1 - z0) / nz : 0),
-        eos_(eos), boundary_(boundary), cfl_(cfl),
+        eos_(eos), boundary_(boundary), cfl_(cfl), reconstruction_(reconstruction),
         cells_("cells3d", nz > 0 ? nz + 2 : 0, ny > 0 ? ny + 2 : 0, nx > 0 ? nx + 2 : 0),
         stage1_("stage1_3d", nz > 0 ? nz + 2 : 0, ny > 0 ? ny + 2 : 0, nx > 0 ? nx + 2 : 0),
         final_("final3d", nz > 0 ? nz + 2 : 0, ny > 0 ? ny + 2 : 0, nx > 0 ? nx + 2 : 0),
@@ -124,6 +147,7 @@ class Solver {
   Real dx() const { return dx_; }
   Real dy() const { return dy_; }
   Real dz() const { return dz_; }
+  VelocityReconstruction reconstruction() const { return reconstruction_; }
 
   std::size_t allocation_bytes() const {
     return (cells_.span() + stage1_.span() + final_.span() + fx_.span() +
@@ -152,6 +176,7 @@ class Solver {
         failure.j < 0 || failure.k < 0) return {};
     auto p = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, primitive_);
     const int i = failure.i, j = failure.j, k = failure.k;
+    const VelocityReconstruction mode = reconstruction_;
     const Slope zero{};
     RejectedFace result{};
     result.available = true;
@@ -163,8 +188,10 @@ class Solver {
       const Slope rs = i == nx_ ?
           (boundary_[1] == Boundary::periodic ? s(k + 1, j + 1, 1) : zero)
           : s(k + 1, j + 1, i + 1);
-      result.left = solver2d::reconstructed(p(k + 1, j + 1, i), ls, 0.5);
-      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      result.left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i), mode), ls, 0.5), mode);
+      result.right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (i == 0 && boundary_[0] == Boundary::reflecting) {
         result.left = result.right; result.left.vx = -result.right.vx;
       }
@@ -179,8 +206,10 @@ class Solver {
       const Slope rs = j == ny_ ?
           (boundary_[3] == Boundary::periodic ? s(k + 1, 1, i + 1) : zero)
           : s(k + 1, j + 1, i + 1);
-      result.left = solver2d::reconstructed(p(k + 1, j, i + 1), ls, 0.5);
-      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      result.left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j, i + 1), mode), ls, 0.5), mode);
+      result.right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (j == 0 && boundary_[2] == Boundary::reflecting) {
         result.left = result.right; result.left.vy = -result.right.vy;
       }
@@ -195,8 +224,10 @@ class Solver {
       const Slope rs = k == nz_ ?
           (boundary_[5] == Boundary::periodic ? s(1, j + 1, i + 1) : zero)
           : s(k + 1, j + 1, i + 1);
-      result.left = solver2d::reconstructed(p(k, j + 1, i + 1), ls, 0.5);
-      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      result.left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k, j + 1, i + 1), mode), ls, 0.5), mode);
+      result.right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (k == 0 && boundary_[4] == Boundary::reflecting) {
         result.left = result.right; result.left.vz = -result.right.vz;
       }
@@ -214,7 +245,9 @@ class Solver {
         !(dx_ > 0 && dy_ > 0 && dz_ > 0 && std::isfinite(dx_) &&
           std::isfinite(dy_) && std::isfinite(dz_)) ||
         !srhd::valid_eos(eos_) || !(cfl_ > 0 && cfl_ <= 0.4 && std::isfinite(cfl_)) ||
-        initial.size() != static_cast<std::size_t>(nx_) * ny_ * nz_)
+        initial.size() != static_cast<std::size_t>(nx_) * ny_ * nz_ ||
+        (reconstruction_ != VelocityReconstruction::primitive_velocity &&
+         reconstruction_ != VelocityReconstruction::spatial_four_velocity))
       return {Status::invalid_configuration};
     for (int d = 0; d < 3; ++d) {
       const auto lower = boundary_[2 * d], upper = boundary_[2 * d + 1];
@@ -321,6 +354,7 @@ class Solver {
     const bool rzlo = boundary_[4] == Boundary::reflecting;
     const bool rzhi = boundary_[5] == Boundary::reflecting;
     const GammaLaw eos = eos_;
+    const VelocityReconstruction mode = reconstruction_;
     auto p = primitive_;
     auto sx = sx_, sy = sy_, sz = sz_;
     auto cs = cs_, xs = xs_, ys = ys_, zs = zs_;
@@ -335,9 +369,18 @@ class Solver {
     if (failure.status != Status::ok) return failure;
     Kokkos::parallel_for("slopes_3d", Policy3D({1, 1, 1}, {nz + 1, ny + 1, nx + 1}),
                          KOKKOS_LAMBDA(int k, int j, int i) {
-      sx(k, j, i) = solver2d::limited_slope(p(k, j, i - 1), p(k, j, i), p(k, j, i + 1));
-      sy(k, j, i) = solver2d::limited_slope(p(k, j - 1, i), p(k, j, i), p(k, j + 1, i));
-      sz(k, j, i) = solver2d::limited_slope(p(k - 1, j, i), p(k, j, i), p(k + 1, j, i));
+      sx(k, j, i) = solver2d::limited_slope(
+          to_reconstruction(p(k, j, i - 1), mode),
+          to_reconstruction(p(k, j, i), mode),
+          to_reconstruction(p(k, j, i + 1), mode));
+      sy(k, j, i) = solver2d::limited_slope(
+          to_reconstruction(p(k, j - 1, i), mode),
+          to_reconstruction(p(k, j, i), mode),
+          to_reconstruction(p(k, j + 1, i), mode));
+      sz(k, j, i) = solver2d::limited_slope(
+          to_reconstruction(p(k - 1, j, i), mode),
+          to_reconstruction(p(k, j, i), mode),
+          to_reconstruction(p(k + 1, j, i), mode));
     });
     Kokkos::parallel_for("faces_x_3d", Policy3D({0, 0, 0}, {nz, ny, nx + 1}),
                          KOKKOS_LAMBDA(int k, int j, int i) {
@@ -346,8 +389,10 @@ class Solver {
                               : sx(k + 1, j + 1, i);
       const Slope rs = i == nx ? (pxhi ? sx(k + 1, j + 1, 1) : zero)
                                : sx(k + 1, j + 1, i + 1);
-      Primitive left = solver2d::reconstructed(p(k + 1, j + 1, i), ls, 0.5);
-      Primitive right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      Primitive left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i), mode), ls, 0.5), mode);
+      Primitive right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (i == 0 && rxlo) { left = right; left.vx = -right.vx; }
       if (i == nx && rxhi) { right = left; right.vx = -left.vx; }
       const auto face = solver2d::hlle(left, right, eos, 0);
@@ -363,8 +408,10 @@ class Solver {
                               : sy(k + 1, j, i + 1);
       const Slope rs = j == ny ? (pyhi ? sy(k + 1, 1, i + 1) : zero)
                                : sy(k + 1, j + 1, i + 1);
-      Primitive left = solver2d::reconstructed(p(k + 1, j, i + 1), ls, 0.5);
-      Primitive right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      Primitive left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j, i + 1), mode), ls, 0.5), mode);
+      Primitive right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (j == 0 && rylo) { left = right; left.vy = -right.vy; }
       if (j == ny && ryhi) { right = left; right.vy = -left.vy; }
       const auto face = solver2d::hlle(left, right, eos, 1);
@@ -380,8 +427,10 @@ class Solver {
                               : sz(k, j + 1, i + 1);
       const Slope rs = k == nz ? (pzhi ? sz(1, j + 1, i + 1) : zero)
                                : sz(k + 1, j + 1, i + 1);
-      Primitive left = solver2d::reconstructed(p(k, j + 1, i + 1), ls, 0.5);
-      Primitive right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      Primitive left = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k, j + 1, i + 1), mode), ls, 0.5), mode);
+      Primitive right = from_reconstruction(solver2d::reconstructed(
+          to_reconstruction(p(k + 1, j + 1, i + 1), mode), rs, -0.5), mode);
       if (k == 0 && rzlo) { left = right; left.vz = -right.vz; }
       if (k == nz && rzhi) { right = left; right.vz = -left.vz; }
       const auto face = solver2d::hlle(left, right, eos, 2);
@@ -527,6 +576,7 @@ class Solver {
   GammaLaw eos_;
   std::array<Boundary, 6> boundary_;
   Real cfl_;
+  VelocityReconstruction reconstruction_;
   bool loaded_ = false;
   CellView cells_, stage1_, final_, fx_, fy_, fz_;
   PrimitiveView primitive_;

@@ -19,6 +19,7 @@ using lich::srhd::GammaLaw;
 using lich::srhd::Primitive;
 using lich::solver3d::Boundary;
 using lich::solver3d::Solver;
+using lich::solver3d::VelocityReconstruction;
 
 constexpr GammaLaw eos{5.0 / 3.0};
 
@@ -164,6 +165,37 @@ bool units() {
                   expected.status == lich::srhd::Status::ok &&
                   error(f.value, expected.value) <= 1e-12,
               "U06 z equal-state flux");
+  for (const Primitive state : {Primitive{1, 0, 0, 0, 1},
+                                Primitive{1, 0.6, 0.3, 0.2, 1},
+                                Primitive{1, 0.9, 0.2, 0.1, 1}}) {
+    const Real v2 = state.vx * state.vx + state.vy * state.vy +
+                    state.vz * state.vz;
+    const Real w = 1 / std::sqrt(1 - v2);
+    const auto u = lich::solver3d::to_reconstruction(
+        state, VelocityReconstruction::spatial_four_velocity);
+    const auto back = lich::solver3d::from_reconstruction(
+        u, VelocityReconstruction::spatial_four_velocity);
+    ok &= check(scaled(u.vx, w * state.vx) <= 1e-12 &&
+                    scaled(u.vy, w * state.vy) <= 1e-12 &&
+                    scaled(u.vz, w * state.vz) <= 1e-12 &&
+                    error(back, state) <= 1e-12,
+                "U06 four-velocity analytic roundtrip");
+  }
+  for (Real magnitude : {1.0, 100.0}) {
+    const Primitive u{1, magnitude, magnitude, magnitude, 1};
+    const auto state = lich::solver3d::from_reconstruction(
+        u, VelocityReconstruction::spatial_four_velocity);
+    const Real v2 = state.vx * state.vx + state.vy * state.vy +
+                    state.vz * state.vz;
+    ok &= check(v2 < 1 && lich::srhd::to_conserved(state, eos).status ==
+                    lich::srhd::Status::ok, "U06 finite four-velocity subluminal");
+  }
+  const Primitive nonfinite_u{1, std::numeric_limits<Real>::infinity(), 0, 0, 1};
+  const auto invalid_u = lich::solver3d::from_reconstruction(
+      nonfinite_u, VelocityReconstruction::spatial_four_velocity);
+  ok &= check(lich::srhd::to_conserved(invalid_u, eos).status !=
+                  lich::srhd::Status::ok,
+              "U06 nonfinite four-velocity explicitly rejected");
   const std::array<Boundary, 6> reflect{
       Boundary::reflecting, Boundary::outflow,
       Boundary::reflecting, Boundary::outflow,
@@ -214,6 +246,26 @@ bool units() {
   const Primitive left{1, 0.05, 0.9, 0, 1};
   const Primitive center{1, 0.7, 0.7, 0, 1};
   const Primitive right{1, 0.95, 0.05, 0, 1};
+  const auto baseline_face = lich::solver2d::reconstructed(
+      center, lich::solver2d::limited_slope(left, center, right), 0.5);
+  ok &= check(lich::srhd::to_conserved(baseline_face, eos).status ==
+                  lich::srhd::Status::invalid_primitive,
+              "U06 ordinary velocity PLM rejects coupled face");
+  const auto four_left = lich::solver3d::to_reconstruction(
+      left, VelocityReconstruction::spatial_four_velocity);
+  const auto four_center = lich::solver3d::to_reconstruction(
+      center, VelocityReconstruction::spatial_four_velocity);
+  const auto four_right = lich::solver3d::to_reconstruction(
+      right, VelocityReconstruction::spatial_four_velocity);
+  const auto slope = lich::solver2d::limited_slope(
+      four_left, four_center, four_right);
+  const auto face = lich::solver3d::from_reconstruction(
+      lich::solver2d::reconstructed(four_center, slope, 0.5),
+      VelocityReconstruction::spatial_four_velocity);
+  const Real face_v2 = face.vx * face.vx + face.vy * face.vy + face.vz * face.vz;
+  ok &= check(face_v2 < 1 && face.rho == center.rho && face.p == center.p &&
+                  lich::srhd::to_conserved(face, eos).status == lich::srhd::Status::ok,
+              "U06 reconstructed four-velocity admissible face");
   Solver invalid(3, 2, 2, 0, 1, 0, 1, 0, 1, eos, all(Boundary::outflow));
   std::vector<Primitive> initial(12);
   for (int k = 0; k < 2; ++k) for (int j = 0; j < 2; ++j) {
@@ -273,9 +325,10 @@ bool rollback(int stage) {
   return check(ok, "U06 rejected-stage rollback");
 }
 
-bool uniform() {
+bool uniform(VelocityReconstruction mode = VelocityReconstruction::primitive_velocity) {
   const Primitive p{1, 0.2, 0.1, -0.05, 1};
-  Solver solver(7, 5, 3, 0, 1, 0, 1, 0, 1, eos, all(Boundary::periodic));
+  Solver solver(7, 5, 3, 0, 1, 0, 1, 0, 1, eos, all(Boundary::periodic),
+                0.4, mode);
   if (solver.load(std::vector<Primitive>(7 * 5 * 3, p)).status !=
       lich::solver3d::Status::ok) return false;
   const Conserved expected = lich::srhd::to_conserved(p, eos).value;
@@ -291,7 +344,9 @@ bool uniform() {
   for (const auto& u : solver.cells()) drift = std::max(drift, error(u, expected));
   const Real total_drift = budget(first, solver.totals(), {});
   const bool ok = drift <= 1e-12 && total_drift <= 1e-10 && max_budget <= 1e-10;
-  std::cout << "M5 3D V01 drift=" << drift << " total_drift=" << total_drift
+  std::cout << "M5 3D V01 mode="
+            << (mode == VelocityReconstruction::primitive_velocity ? "primitive" : "four_velocity")
+            << " drift=" << drift << " total_drift=" << total_drift
             << " budget=" << max_budget << " result=" << (ok ? "PASS" : "FAIL") << '\n';
   return check(ok, "V01 uniform flow");
 }
@@ -442,13 +497,14 @@ bool reduction2d(int plane, bool shock) {
   return check(ok, "V06 2D reduction");
 }
 
-bool oblique() {
+bool oblique(VelocityReconstruction mode = VelocityReconstruction::primitive_velocity) {
   bool ok = true;
   Real previous = std::numeric_limits<Real>::infinity();
   Real e32 = 0, e64 = 0;
   const Real pi = std::numbers::pi_v<Real>;
   for (int n : {16, 32, 64}) {
-    Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, eos, all(Boundary::periodic));
+    Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, eos, all(Boundary::periodic),
+                  0.4, mode);
     if (solver.load(oblique_initial(n)).status != lich::solver3d::Status::ok)
       return false;
     const Conserved before = solver.totals();
@@ -470,13 +526,17 @@ bool oblique() {
     previous = l1;
     if (n == 32) e32 = l1;
     if (n == 64) e64 = l1;
-    std::cout << "M5 3D V02 n=" << n << " l1_rho=" << l1
+    std::cout << "M5 3D V02 mode="
+              << (mode == VelocityReconstruction::primitive_velocity ? "primitive" : "four_velocity")
+              << " n=" << n << " l1_rho=" << l1
               << " steps=" << run.steps << " budget=" << run.max_budget
               << " total_drift=" << drift << '\n';
   }
   const Real order = std::log2(e32 / e64);
   ok &= order >= 1.5 && order <= 2.3;
-  std::cout << "M5 3D V02 order_32_64=" << order
+  std::cout << "M5 3D V02 mode="
+            << (mode == VelocityReconstruction::primitive_velocity ? "primitive" : "four_velocity")
+            << " order_32_64=" << order
             << " result=" << (ok ? "PASS" : "FAIL") << '\n';
   return check(ok, "V02 3D oblique convergence");
 }
@@ -487,8 +547,8 @@ std::array<Boundary, 6> sphere_boundaries() {
           Boundary::reflecting, Boundary::outflow};
 }
 
-bool sphere(int n, Real* peak_out = nullptr) {
-  Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, eos, sphere_boundaries());
+bool sphere(int n, VelocityReconstruction mode, Real* peak_out = nullptr) {
+  Solver solver(n, n, n, 0, 1, 0, 1, 0, 1, eos, sphere_boundaries(), 0.4, mode);
   if (solver.load(sphere_initial(n)).status != lich::solver3d::Status::ok)
     return false;
   const auto run = evolve(solver, 0.4);
@@ -513,7 +573,9 @@ bool sphere(int n, Real* peak_out = nullptr) {
     }
   const bool ok = symmetry <= 1e-9 && run.max_budget <= 1e-10;
   if (peak_out != nullptr) *peak_out = peak;
-  std::cout << "M5 3D R17 sphere n=" << n << " symmetry=" << symmetry
+  std::cout << "M5 3D R17 sphere mode="
+            << (mode == VelocityReconstruction::primitive_velocity ? "primitive" : "four_velocity")
+            << " n=" << n << " symmetry=" << symmetry
             << " peak_rho=" << peak << " steps=" << run.steps
             << " budget=" << run.max_budget
             << " result=" << (ok ? "PASS" : "FAIL") << '\n';
@@ -523,13 +585,18 @@ bool sphere(int n, Real* peak_out = nullptr) {
 bool dump_case(const std::string& name) {
   const bool uniform_case = name == "uniform";
   const bool wave = name == "oblique";
-  const bool blast = name == "sphere" || name == "sphere-64";
+  const bool blast = name == "sphere" || name == "sphere-64" ||
+                     name == "sphere-four" || name == "sphere-64-four";
   if (!uniform_case && !wave && !blast) return false;
-  const int nx = uniform_case ? 7 : name == "sphere-64" ? 64 : 32;
+  const bool four = name == "sphere-four" || name == "sphere-64-four";
+  const int nx = uniform_case ? 7 :
+      (name == "sphere-64" || name == "sphere-64-four") ? 64 : 32;
   const int ny = uniform_case ? 5 : nx, nz = uniform_case ? 3 : nx;
   const Real final_time = uniform_case ? 0.1 : wave ? 0.2 : 0.4;
   const auto bc = blast ? sphere_boundaries() : all(Boundary::periodic);
-  Solver solver(nx, ny, nz, 0, 1, 0, 1, 0, 1, eos, bc);
+  const auto mode = four ? VelocityReconstruction::spatial_four_velocity :
+                           VelocityReconstruction::primitive_velocity;
+  Solver solver(nx, ny, nz, 0, 1, 0, 1, 0, 1, eos, bc, 0.4, mode);
   const auto initial = uniform_case
       ? std::vector<Primitive>(nx * ny * nz, {1, 0.2, 0.1, -0.05, 1})
       : wave ? oblique_initial(nx) : sphere_initial(nx);
@@ -553,7 +620,9 @@ bool dump_case(const std::string& name) {
   std::cout << "# case=" << label << " nx=" << nx << " ny=" << ny
             << " nz=" << nz << " time=" << final_time << " gamma=" << eos.gamma
             << " steps=" << run.steps << " max_budget=" << run.max_budget
-            << " boundary=" << (blast ? "reflect-outflow" : "periodic") << '\n';
+            << " boundary=" << (blast ? "reflect-outflow" : "periodic")
+            << " reconstruction=" << (four ? "spatial_four_velocity" : "primitive_velocity")
+            << '\n';
   std::cout << "case,nx,ny,nz,i,j,k,x,y,z,D,Sx,Sy,Sz,tau,rho,vx,vy,vz,p\n";
   for (int k = 0; k < nz; ++k) for (int j = 0; j < ny; ++j)
     for (int i = 0; i < nx; ++i) {
@@ -575,9 +644,12 @@ bool dump_case(const std::string& name) {
 int main(int argc, char* argv[]) {
   const std::string mode = argc == 2 ? argv[1] : "--unit";
   if (argc > 2 || (mode != "--unit" && mode != "--science" &&
-                   mode != "--blast" && mode != "--dump-uniform" &&
+                   mode != "--science-four" && mode != "--blast" &&
+                   mode != "--blast-four" && mode != "--dump-uniform" &&
                    mode != "--dump-oblique" && mode != "--dump-sphere" &&
-                   mode != "--dump-sphere-64")) return 2;
+                   mode != "--dump-sphere-64" &&
+                   mode != "--dump-sphere-four" &&
+                   mode != "--dump-sphere-64-four")) return 2;
   Kokkos::initialize(argc, argv);
   int result = 0;
   {
@@ -585,12 +657,17 @@ int main(int argc, char* argv[]) {
     std::cerr << std::setprecision(17);
     if (mode.rfind("--dump-", 0) == 0) {
       result = dump_case(mode.substr(7)) ? 0 : 1;
-    } else if (mode == "--blast") {
+    } else if (mode == "--blast" || mode == "--blast-four") {
+      const auto selected = mode == "--blast-four" ?
+          VelocityReconstruction::spatial_four_velocity :
+          VelocityReconstruction::primitive_velocity;
       Real peak32 = 0, peak64 = 0;
-      const bool a = sphere(32, &peak32);
-      const bool b = sphere(64, &peak64);
+      const bool a = sphere(32, selected, &peak32);
+      const bool b = sphere(64, selected, &peak64);
       const bool trend = a && b && peak64 >= peak32;
-      std::cout << "M5 3D R17 peak_trend="
+      std::cout << "M5 3D R17 mode="
+                << (selected == VelocityReconstruction::primitive_velocity ?
+                    "primitive" : "four_velocity") << " peak_trend="
                 << (!a || !b ? "NOT_EVALUATED" : trend ? "PASS" : "FAIL")
                 << " peak32=" << peak32 << " peak64=" << peak64 << '\n';
       result = a && b && trend ? 0 : 1;
@@ -599,6 +676,7 @@ int main(int argc, char* argv[]) {
       ok &= rollback(1);
       ok &= rollback(2);
       ok &= uniform();
+      ok &= uniform(VelocityReconstruction::spatial_four_velocity);
       for (int axis = 0; axis < 3; ++axis) {
         ok &= reduction1d(axis, false);
         ok &= reduction1d(axis, true);
@@ -606,6 +684,8 @@ int main(int argc, char* argv[]) {
         ok &= reduction2d(axis, true);
       }
       if (mode == "--science") ok &= oblique();
+      if (mode == "--science-four")
+        ok &= oblique(VelocityReconstruction::spatial_four_velocity);
       result = ok ? 0 : 1;
     }
   }

@@ -26,6 +26,8 @@ def main():
             if (metadata.get("case") != "sphere" or int(metadata.get("nx", 0)) != expected_n or
                 int(metadata.get("ny", 0)) != expected_n or int(metadata.get("nz", 0)) != expected_n):
                 raise ValueError(f"{path}: wrong case/grid")
+            if metadata.get("reconstruction") not in {"primitive_velocity", "spatial_four_velocity"}:
+                raise ValueError(f"{path}: missing reconstruction mode")
             fields = {key: np.full((expected_n,) * 3, np.nan)
                       for key in ("rho", "p", "speed")}
             count = 0
@@ -42,10 +44,12 @@ def main():
                 count += 1
         if count != expected_n ** 3 or not all(np.isfinite(a).all() for a in fields.values()):
             raise ValueError(f"{path}: incomplete or nonfinite grid")
-        return fields
+        return fields, metadata["reconstruction"]
 
-    fields32 = read(args.sphere32, 32)
-    fields64 = read(args.sphere64, 64)
+    fields32, mode32 = read(args.sphere32, 32)
+    fields64, mode64 = read(args.sphere64, 64)
+    if mode32 != mode64:
+        raise ValueError("sphere plots require the same reconstruction mode")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name in ("rho", "p", "speed"):
         low = min(float(fields32[name].min()), float(fields64[name].min()))
@@ -67,7 +71,7 @@ def main():
                 ax.set(title=f"N={n}: {label}", xlabel="first coordinate",
                        ylabel="second coordinate", aspect="equal")
         fig.colorbar(image, ax=axes, label=name)
-        fig.suptitle(f"Lich M5 R17 sphere, t=0.4, {name}; common scale N32/N64")
+        fig.suptitle(f"Lich M5 R17 sphere, {mode32}, t=0.4, {name}; common scale N32/N64")
         output = args.output_dir / f"sphere-{name}.svg"
         fig.savefig(output, format="svg")
         plt.close(fig)

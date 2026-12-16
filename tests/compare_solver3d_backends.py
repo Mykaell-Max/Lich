@@ -10,7 +10,8 @@ FIELDS = ("x", "y", "z", "D", "Sx", "Sy", "Sz", "tau",
           "rho", "vx", "vy", "vz", "p")
 CONSERVED = ("D", "Sx", "Sy", "Sz", "tau")
 PRIMITIVE = ("rho", "vx", "vy", "vz", "p")
-META = ("case", "nx", "ny", "nz", "time", "gamma", "steps", "boundary")
+META = ("case", "nx", "ny", "nz", "time", "gamma", "steps", "boundary",
+        "reconstruction")
 
 
 def read(path):
@@ -22,6 +23,8 @@ def read(path):
         raise ValueError(f"{path}: unexpected metadata")
     if metadata["case"] not in {"uniform", "oblique", "sphere"}:
         raise ValueError(f"{path}: invalid case")
+    if metadata["reconstruction"] not in {"primitive_velocity", "spatial_four_velocity"}:
+        raise ValueError(f"{path}: invalid reconstruction")
     nx, ny, nz = (int(metadata[key]) for key in ("nx", "ny", "nz"))
     if min(nx, ny, nz) < 2 or int(metadata["steps"]) < 1 or not all(
         math.isfinite(float(metadata[key]))
@@ -65,7 +68,8 @@ def compare(cpu, cuda):
     conserved = max(maxima[key] for key in CONSERVED)
     primitive = max(maxima[key] for key in PRIMITIVE)
     ok = max(coord, conserved, primitive) <= limit
-    print(f"M5 3D V05 case={cm['case']} cells={len(cr)} steps={cm['steps']} "
+    print(f"M5 3D V05 case={cm['case']} reconstruction={cm['reconstruction']} "
+          f"cells={len(cr)} steps={cm['steps']} "
           f"coordinates={coord:.17g} conserved={conserved:.17g} "
           f"primitive={primitive:.17g} limit={limit:.1g} "
           f"result={'PASS' if ok else 'FAIL'}")
