@@ -107,7 +107,7 @@ std::vector<Primitive> sphere_initial(int n) {
     for (int i = 0; i < n; ++i) {
       const Real x = (i + 0.5) / n, y = (j + 0.5) / n, z = (k + 0.5) / n;
       states[index(i, j, k, n, n)] =
-          {1, 0, 0, 0, x * x + y * y + z * z < 0.25 ? 1000 : 1};
+          {1, 0, 0, 0, x * x + y * y + z * z < 0.25 ? 1000.0 : 1.0};
     }
   return states;
 }

@@ -136,7 +136,7 @@ class Solver {
 
   std::array<std::size_t, 6> cell_layout() const {
     return {cells_.extent(0), cells_.extent(1), cells_.extent(2),
-            cells_.stride_0(), cells_.stride_1(), cells_.stride_2()};
+            cells_.stride(0), cells_.stride(1), cells_.stride(2)};
   }
 
 #if defined(LICH_TEST_3D_STAGE_FAULTS)
