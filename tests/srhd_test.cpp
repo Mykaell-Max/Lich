@@ -14,7 +14,26 @@ using lich::Real;
 using lich::srhd::Conserved;
 using lich::srhd::GammaLaw;
 using lich::srhd::Primitive;
+using lich::srhd::Speeds;
 using lich::srhd::Status;
+
+struct Fixture {
+  Primitive primitive;
+  GammaLaw eos;
+};
+
+struct Diagnostics {
+  Conserved conserved;
+  Conserved flux[3];
+  Speeds speeds[3];
+  Primitive recovered;
+  Real scaled_residual;
+};
+
+struct StressDiagnostics {
+  Diagnostics values;
+  lich::srhd::Recovery recovery;
+};
 
 bool close(Real actual, Real expected, Real tolerance, Real floor = 1e-12) {
   return std::isfinite(actual) &&
@@ -39,6 +58,17 @@ bool analytic_tests() {
   const auto cs = lich::srhd::sound_speed_squared(rest, eos);
   good &= check(h.status == Status::ok && close(h.value, 2.25, 1e-12), "enthalpy");
   good &= check(cs.status == Status::ok && close(cs.value, 10.0 / 27.0, 1e-12), "sound speed");
+  const auto h_four_thirds = lich::srhd::specific_enthalpy(rest, {4.0 / 3.0});
+  const auto cs_four_thirds = lich::srhd::sound_speed_squared(rest, {4.0 / 3.0});
+  const auto h_two = lich::srhd::specific_enthalpy(rest, {2.0});
+  const auto cs_two = lich::srhd::sound_speed_squared(rest, {2.0});
+  good &= check(h_four_thirds.status == Status::ok &&
+                close(h_four_thirds.value, 3.0, 1e-12) &&
+                cs_four_thirds.status == Status::ok &&
+                close(cs_four_thirds.value, 2.0 / 9.0, 1e-12) &&
+                h_two.status == Status::ok && close(h_two.value, 2.0, 1e-12) &&
+                cs_two.status == Status::ok && close(cs_two.value, 0.5, 1e-12),
+                "additional gamma-law analytic states");
   const auto rest_u = lich::srhd::to_conserved(rest, eos);
   good &= check(rest_u.status == Status::ok && close(rest_u.value.D, 2.0, 1e-12) &&
                 close(rest_u.value.Sx, 0.0, 1e-12) &&
@@ -149,88 +179,158 @@ bool device_invalid_tests() {
                "device invalid states");
 }
 
-bool stress_tests() {
+bool stress_tests(bool dump) {
   const GammaLaw eos{5.0 / 3.0};
   const Primitive cases[] = {
       {1e-12, 0.1, 0.0, 0.0, 1e-13},
       {1.0, 0.9999, 0.0, 0.0, 1.0},
       {1.0, 0.2, 0.0, 0.0, 1e-10},
       {1e-6, 0.5, 0.0, 0.0, 1e3}};
+  constexpr int count = 4;
+  Kokkos::View<Primitive*, lich::MemorySpace> device_cases("stress_cases", count);
+  Kokkos::View<StressDiagnostics*, lich::MemorySpace> device_results("stress_results", count);
+  auto host_cases = Kokkos::create_mirror_view(device_cases);
+  for (int i = 0; i < count; ++i) host_cases(i) = cases[i];
+  Kokkos::deep_copy(device_cases, host_cases);
+  Kokkos::parallel_for("stress_recovery", Kokkos::RangePolicy<lich::ExecutionSpace>(0, count),
+                       KOKKOS_LAMBDA(const int i) {
+    const auto u = lich::srhd::to_conserved(device_cases(i), eos);
+    Diagnostics values{};
+    if (u.status != Status::ok) {
+      const StressDiagnostics result{values, {u.status, {}, 0, 0.0}};
+      device_results(i) = result;
+      return;
+    }
+    values.conserved = u.value;
+    for (int axis = 0; axis < 3; ++axis) {
+      const auto flux = lich::srhd::physical_flux(device_cases(i), eos, axis);
+      const auto speeds = lich::srhd::characteristic_speeds(device_cases(i), eos, axis);
+      if (flux.status != Status::ok || speeds.status != Status::ok) {
+        const StressDiagnostics result{values,
+                                       {Status::arithmetic_failure, {}, 0, 0.0}};
+        device_results(i) = result;
+        return;
+      }
+      values.flux[axis] = flux.value;
+      values.speeds[axis] = speeds.value;
+    }
+    const auto recovered = lich::srhd::recover(u.value, eos);
+    values.recovered = recovered.value;
+    values.scaled_residual = recovered.scaled_residual;
+    const StressDiagnostics result{values, recovered};
+    device_results(i) = result;
+  });
+  const auto host_results = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{}, device_results);
   bool good = true;
-  for (int i = 0; i < 4; ++i) {
-    const auto u = lich::srhd::to_conserved(cases[i], eos);
-    const auto p = u.status == Status::ok
-                       ? lich::srhd::recover(u.value, eos)
-                       : lich::srhd::Recovery{u.status, {}, 0, 0.0};
+  for (int i = 0; i < count; ++i) {
+    const auto p = host_results(i).recovery;
     const bool pass = p.status == Status::ok &&
                       close(p.value.rho, cases[i].rho, 1e-6, 1e-20) &&
                       close(p.value.vx, cases[i].vx, 1e-6) &&
                       close(p.value.p, cases[i].p, 1e-6, 1e-20);
-    std::cout << "stress=" << i << " status=" << static_cast<int>(p.status)
+    std::cout << "stress=" << i << " backend=" << lich::ExecutionSpace::name()
+              << " status=" << static_cast<int>(p.status)
               << " iterations=" << p.iterations << " residual=" << p.scaled_residual
               << " result=" << (pass ? "PASS" : "FAIL") << '\n';
+    if (dump && pass) {
+      const Diagnostics values = host_results(i).values;
+      const auto emit_conserved = [](const Conserved& u) {
+        std::cout << ' ' << u.D << ' ' << u.Sx << ' ' << u.Sy
+                  << ' ' << u.Sz << ' ' << u.tau;
+      };
+      std::cout << "stress_state " << i << ' ' << eos.gamma << ' ' << cases[i].rho
+                << ' ' << cases[i].vx << ' ' << cases[i].vy << ' ' << cases[i].vz
+                << ' ' << cases[i].p;
+      emit_conserved(values.conserved);
+      for (const auto& flux : values.flux) emit_conserved(flux);
+      for (const auto& waves : values.speeds)
+        std::cout << ' ' << waves.minus << ' ' << waves.contact << ' ' << waves.plus;
+      std::cout << ' ' << p.value.rho << ' ' << p.value.vx << ' '
+                << p.value.vy << ' ' << p.value.vz << ' ' << p.value.p << '\n';
+    }
     good &= pass;
   }
   return good;
 }
 
-std::vector<Primitive> fixtures() {
-  std::vector<Primitive> values;
-  values.push_back({2.0, 0.6, 0.0, 0.0, 1.0});
-  values.push_back({1.0, 0.0, 0.0, 0.0, 1.0});
+std::vector<Fixture> fixtures() {
+  std::vector<Fixture> values;
+  values.push_back({{2.0, 0.6, 0.0, 0.0, 1.0}, {5.0 / 3.0}});
+  values.push_back({{1.0, 0.0, 0.0, 0.0, 1.0}, {5.0 / 3.0}});
   for (int i = 0; i < 256; ++i) {
     const Real rho = std::pow(10.0, -6.0 + 9.0 * ((i * 37) % 256) / 255.0);
     const Real ratio = std::pow(10.0, -4.0 + 7.0 * ((i * 91) % 256) / 255.0);
     const Real vx = 0.98 * (2.0 * ((i * 29) % 256) / 255.0 - 1.0);
     const Real vy = 0.05 * (2.0 * ((i * 47) % 256) / 255.0 - 1.0);
-    values.push_back({rho, vx, vy, 0.0, rho * ratio});
+    values.push_back({{rho, vx, vy, 0.0, rho * ratio}, {5.0 / 3.0}});
+  }
+  constexpr Real gammas[] = {4.0 / 3.0, 5.0 / 3.0, 2.0};
+  for (const Real gamma : gammas) {
+    for (int i = 0; i < 128; ++i) {
+      const Real rho = std::pow(10.0, -4.0 + 6.0 * ((i * 37) % 128) / 127.0);
+      const Real ratio = std::pow(10.0, -3.0 + 5.0 * ((i * 53) % 128) / 127.0);
+      const Real vx = 0.65 * (2.0 * ((i * 29) % 128) / 127.0 - 1.0);
+      const Real vy = 0.20 * (2.0 * ((i * 47) % 128) / 127.0 - 1.0);
+      const Real vz = 0.15 * (2.0 * ((i * 71) % 128) / 127.0 - 1.0);
+      values.push_back({{rho, vx, vy, vz, rho * ratio}, {gamma}});
+    }
   }
   return values;
 }
 
 bool roundtrip_tests(bool dump) {
-  const GammaLaw eos{5.0 / 3.0};
   const auto originals = fixtures();
   const int count = static_cast<int>(originals.size());
-  Kokkos::View<Primitive*, lich::MemorySpace> inputs("inputs", count);
-  Kokkos::View<Primitive*, lich::MemorySpace> outputs("outputs", count);
+  Kokkos::View<Fixture*, lich::MemorySpace> inputs("inputs", count);
+  Kokkos::View<Diagnostics*, lich::MemorySpace> outputs("outputs", count);
   Kokkos::View<int*, lich::MemorySpace> statuses("statuses", count);
-  Kokkos::View<Real*, lich::MemorySpace> residuals("residuals", count);
   auto host_inputs = Kokkos::create_mirror_view(inputs);
   for (int i = 0; i < count; ++i) host_inputs(i) = originals[i];
   Kokkos::deep_copy(inputs, host_inputs);
   Kokkos::parallel_for("srhd_roundtrip", Kokkos::RangePolicy<lich::ExecutionSpace>(0, count),
                        KOKKOS_LAMBDA(const int i) {
-    const auto u = lich::srhd::to_conserved(inputs(i), eos);
+    const Fixture fixture = inputs(i);
+    Diagnostics record{};
+    const auto u = lich::srhd::to_conserved(fixture.primitive, fixture.eos);
     if (u.status != Status::ok) {
       statuses(i) = static_cast<int>(u.status);
       return;
     }
+    record.conserved = u.value;
     for (int axis = 0; axis < 3; ++axis) {
-      const auto flux = lich::srhd::physical_flux(inputs(i), eos, axis);
-      const auto speeds = lich::srhd::characteristic_speeds(inputs(i), eos, axis);
+      const auto flux = lich::srhd::physical_flux(fixture.primitive, fixture.eos, axis);
+      const auto speeds = lich::srhd::characteristic_speeds(fixture.primitive, fixture.eos, axis);
       if (flux.status != Status::ok || speeds.status != Status::ok) {
         statuses(i) = static_cast<int>(Status::arithmetic_failure);
         return;
       }
+      record.flux[axis] = flux.value;
+      record.speeds[axis] = speeds.value;
     }
-    const auto recovered = lich::srhd::recover(u.value, eos);
+    const auto recovered = lich::srhd::recover(u.value, fixture.eos);
     statuses(i) = static_cast<int>(recovered.status);
-    outputs(i) = recovered.value;
-    residuals(i) = recovered.scaled_residual;
+    record.recovered = recovered.value;
+    record.scaled_residual = recovered.scaled_residual;
+    outputs(i) = record;
   });
   const auto host_outputs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, outputs);
   const auto host_statuses = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, statuses);
-  const auto host_residuals = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, residuals);
   bool good = true;
   Real max_scaled_error = 0.0;
+  const auto emit_conserved = [](const Conserved& u) {
+    std::cout << ' ' << u.D << ' ' << u.Sx << ' ' << u.Sy
+              << ' ' << u.Sz << ' ' << u.tau;
+  };
   for (int i = 0; i < count; ++i) {
     if (host_statuses(i) != static_cast<int>(Status::ok)) {
       std::cerr << "FAIL recovery fixture=" << i << " status=" << host_statuses(i) << '\n';
       good = false;
       continue;
     }
-    const Primitive actual = host_outputs(i), expected = originals[i];
+    const Diagnostics record = host_outputs(i);
+    const Primitive actual = record.recovered, expected = originals[i].primitive;
+    const GammaLaw eos = originals[i].eos;
     const Real components_a[] = {actual.rho, actual.vx, actual.vy, actual.vz, actual.p};
     const Real components_e[] = {expected.rho, expected.vx, expected.vy, expected.vz, expected.p};
     for (int j = 0; j < 5; ++j) {
@@ -249,12 +349,30 @@ bool roundtrip_tests(bool dump) {
                   close(reconserved.value.D, original_u.value.D, 1e-9) &&
                   close(reconserved.value.Sx, original_u.value.Sx, 1e-9) &&
                   close(reconserved.value.Sy, original_u.value.Sy, 1e-9) &&
+                  close(reconserved.value.Sz, original_u.value.Sz, 1e-9) &&
                   close(reconserved.value.tau, original_u.value.tau, 1e-9), "U-P-U");
+    for (int axis = 0; axis < 3; ++axis) {
+      const Speeds waves = record.speeds[axis];
+      if (!(std::isfinite(waves.minus) && std::isfinite(waves.contact) &&
+            std::isfinite(waves.plus) && waves.minus > -1.0 &&
+            waves.plus < 1.0 && waves.minus < waves.contact &&
+            waves.contact < waves.plus)) {
+        std::cerr << "FAIL speeds fixture=" << i << " axis=" << axis << '\n';
+        good = false;
+      }
+    }
     if (dump) {
-      std::cout << i << ' ' << actual.rho << ' ' << actual.vx << ' '
+      const Primitive input = originals[i].primitive;
+      std::cout << "state " << i << ' ' << eos.gamma << ' ' << input.rho << ' '
+                << input.vx << ' ' << input.vy << ' ' << input.vz << ' ' << input.p;
+      emit_conserved(record.conserved);
+      for (const auto& flux : record.flux) emit_conserved(flux);
+      for (const auto& waves : record.speeds)
+        std::cout << ' ' << waves.minus << ' ' << waves.contact << ' ' << waves.plus;
+      std::cout << ' ' << actual.rho << ' ' << actual.vx << ' '
                 << actual.vy << ' ' << actual.vz << ' ' << actual.p << '\n';
     }
-    if (!std::isfinite(host_residuals(i)) || host_residuals(i) > 1e-12) {
+    if (!std::isfinite(record.scaled_residual) || record.scaled_residual > 1e-12) {
       std::cerr << "FAIL residual fixture=" << i << '\n';
       good = false;
     }
@@ -277,7 +395,7 @@ int main(int argc, char* argv[]) {
     bool good = analytic_tests();
     good &= invalid_tests();
     good &= device_invalid_tests();
-    good &= stress_tests();
+    good &= stress_tests(dump);
     good &= roundtrip_tests(dump);
     result = good ? 0 : 1;
   }
