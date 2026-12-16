@@ -141,6 +141,71 @@ class Solver {
 
 #if defined(LICH_TEST_3D_STAGE_FAULTS)
   void set_test_fault_stage(int stage) { test_fault_stage_ = stage; }
+
+  struct RejectedFace {
+    bool available = false;
+    Primitive left{}, right{};
+  };
+
+  RejectedFace rejected_face(Failure failure) const {
+    if (failure.axis < 0 || failure.axis > 2 || failure.i < 0 ||
+        failure.j < 0 || failure.k < 0) return {};
+    auto p = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, primitive_);
+    const int i = failure.i, j = failure.j, k = failure.k;
+    const Slope zero{};
+    RejectedFace result{};
+    result.available = true;
+    if (failure.axis == 0) {
+      auto s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, sx_);
+      const Slope ls = i == 0 ?
+          (boundary_[0] == Boundary::periodic ? s(k + 1, j + 1, nx_) : zero)
+          : s(k + 1, j + 1, i);
+      const Slope rs = i == nx_ ?
+          (boundary_[1] == Boundary::periodic ? s(k + 1, j + 1, 1) : zero)
+          : s(k + 1, j + 1, i + 1);
+      result.left = solver2d::reconstructed(p(k + 1, j + 1, i), ls, 0.5);
+      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      if (i == 0 && boundary_[0] == Boundary::reflecting) {
+        result.left = result.right; result.left.vx = -result.right.vx;
+      }
+      if (i == nx_ && boundary_[1] == Boundary::reflecting) {
+        result.right = result.left; result.right.vx = -result.left.vx;
+      }
+    } else if (failure.axis == 1) {
+      auto s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, sy_);
+      const Slope ls = j == 0 ?
+          (boundary_[2] == Boundary::periodic ? s(k + 1, ny_, i + 1) : zero)
+          : s(k + 1, j, i + 1);
+      const Slope rs = j == ny_ ?
+          (boundary_[3] == Boundary::periodic ? s(k + 1, 1, i + 1) : zero)
+          : s(k + 1, j + 1, i + 1);
+      result.left = solver2d::reconstructed(p(k + 1, j, i + 1), ls, 0.5);
+      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      if (j == 0 && boundary_[2] == Boundary::reflecting) {
+        result.left = result.right; result.left.vy = -result.right.vy;
+      }
+      if (j == ny_ && boundary_[3] == Boundary::reflecting) {
+        result.right = result.left; result.right.vy = -result.left.vy;
+      }
+    } else {
+      auto s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, sz_);
+      const Slope ls = k == 0 ?
+          (boundary_[4] == Boundary::periodic ? s(nz_, j + 1, i + 1) : zero)
+          : s(k, j + 1, i + 1);
+      const Slope rs = k == nz_ ?
+          (boundary_[5] == Boundary::periodic ? s(1, j + 1, i + 1) : zero)
+          : s(k + 1, j + 1, i + 1);
+      result.left = solver2d::reconstructed(p(k, j + 1, i + 1), ls, 0.5);
+      result.right = solver2d::reconstructed(p(k + 1, j + 1, i + 1), rs, -0.5);
+      if (k == 0 && boundary_[4] == Boundary::reflecting) {
+        result.left = result.right; result.left.vz = -result.right.vz;
+      }
+      if (k == nz_ && boundary_[5] == Boundary::reflecting) {
+        result.right = result.left; result.right.vz = -result.left.vz;
+      }
+    }
+    return result;
+  }
 #endif
 
   Failure load(const std::vector<Primitive>& initial) {

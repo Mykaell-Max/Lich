@@ -125,10 +125,23 @@ Run evolve(Solver& solver, Real final_time) {
   while (progress.time < final_time && progress.accepted_steps < 20000) {
     const auto step = solver.advance(final_time - progress.time);
     if (step.failure.status != lich::solver3d::Status::ok) {
-      std::cerr << "FAIL stage=" << step.failure.stage << " axis="
+      std::cerr << "FAIL time=" << progress.time << " accepted_steps="
+                << progress.accepted_steps << " dt=" << step.dt
+                << " stage=" << step.failure.stage << " axis="
                 << step.failure.axis << " i=" << step.failure.i << " j="
                 << step.failure.j << " k=" << step.failure.k << " physics="
                 << static_cast<int>(step.failure.physics) << '\n';
+      const auto face = solver.rejected_face(step.failure);
+      if (face.available) {
+        const auto show = [](const char* side, Primitive p) {
+          const Real v2 = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz;
+          std::cerr << "rejected_face " << side << " rho=" << p.rho
+                    << " vx=" << p.vx << " vy=" << p.vy << " vz=" << p.vz
+                    << " p=" << p.p << " v2=" << v2 << '\n';
+        };
+        show("left", face.left);
+        show("right", face.right);
+      }
       return run;
     }
     if (!progress.accept(step, final_time)) return run;
@@ -569,14 +582,16 @@ int main(int argc, char* argv[]) {
   int result = 0;
   {
     std::cout << std::setprecision(17);
+    std::cerr << std::setprecision(17);
     if (mode.rfind("--dump-", 0) == 0) {
       result = dump_case(mode.substr(7)) ? 0 : 1;
     } else if (mode == "--blast") {
       Real peak32 = 0, peak64 = 0;
       const bool a = sphere(32, &peak32);
       const bool b = sphere(64, &peak64);
-      const bool trend = peak64 >= peak32;
-      std::cout << "M5 3D R17 peak_trend=" << (trend ? "PASS" : "FAIL")
+      const bool trend = a && b && peak64 >= peak32;
+      std::cout << "M5 3D R17 peak_trend="
+                << (!a || !b ? "NOT_EVALUATED" : trend ? "PASS" : "FAIL")
                 << " peak32=" << peak32 << " peak64=" << peak64 << '\n';
       result = a && b && trend ? 0 : 1;
     } else {
