@@ -293,6 +293,9 @@ class Solver {
     return {};
   }
 
+ public:
+  // nvcc extended device lambdas require a public enclosing member function.
+  // These are implementation entry points; advance() remains the mode selector.
   // Reapply boundaries, recover cell primitives, limit slopes, and build
   // one shared HLLE flux at each face of the current SSPRK2 stage.
   Failure plm_faces(Kokkos::View<Conserved*, MemorySpace> input, int stage) {
@@ -354,7 +357,8 @@ class Solver {
 
   Step advance_plm(Real remaining) {
     Step step{};
-    if (!loaded_ || !(remaining > 0 && std::isfinite(remaining))) {
+    if (method_ != Method::plm_ssprk2 || !loaded_ ||
+        !(remaining > 0 && std::isfinite(remaining))) {
       step.failure.status = Status::invalid_timestep;
       return step;
     }
@@ -442,6 +446,7 @@ class Solver {
     return step;
   }
 
+ private:
   int n_;
   Real x0_, dx_;
   GammaLaw eos_;
