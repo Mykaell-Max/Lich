@@ -3,6 +3,8 @@
 /.vs/
 /.vscode/
 *.log
+__pycache__/
+*.py[cod]
 
 # Private project specification and agent context: never stage for GitHub.
 /docs/
