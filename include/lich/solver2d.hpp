@@ -304,7 +304,8 @@ class Solver {
     const int nx = nx_, ny = ny_;
     const GammaLaw eos = eos_;
     const Real inv_dx = 1.0 / dx_, inv_dy = 1.0 / dy_;
-    auto primitive = primitives_, rate = rates_;
+    auto primitive = primitives_;
+    auto rate = rates_;
     auto status = cell_status_;
     Kokkos::parallel_for("cfl_2d", Policy2D({0, 0}, {ny, nx}),
                          KOKKOS_LAMBDA(int j, int i) {
