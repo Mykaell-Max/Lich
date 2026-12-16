@@ -54,13 +54,12 @@ int main(int argc, char* argv[]) {
         result = 1;
       } else {
         const lich::Real final_time = smooth ? 1.0 : 0.4;
-        lich::Real time = 0;
-        int steps = 0;
-        while (time < final_time && steps < 10000) {
-          const lich::Real remaining = final_time - time;
+        lich::solver1d::Progress progress{};
+        while (progress.time < final_time && progress.accepted_steps < 10000) {
+          const lich::Real remaining = final_time - progress.time;
           const auto step = solver.advance(remaining);
           if (step.failure.status != lich::solver1d::Status::ok) {
-            std::cerr << "step failure step=" << steps << " stage="
+            std::cerr << "step failure step=" << progress.accepted_steps << " stage="
                       << step.failure.stage << " cell_or_face="
                       << step.failure.index << " status="
                       << static_cast<int>(step.failure.status) << " physics="
@@ -68,15 +67,13 @@ int main(int argc, char* argv[]) {
             result = 1;
             break;
           }
-          const lich::Real next_time = time + step.dt;
-          if (!(next_time > time)) { result = 1; break; }
-          time = step.dt == remaining ? final_time : next_time;
-          ++steps;
+          if (!progress.accept(step, final_time)) { result = 1; break; }
         }
-        if (time != final_time) result = 1;
+        if (progress.time != final_time) result = 1;
         if (result == 0) {
           std::cerr << std::setprecision(17) << "case=" << case_name
-                    << " cells=" << n << " time=" << time << " steps=" << steps
+                    << " cells=" << n << " time=" << progress.time
+                    << " steps=" << progress.accepted_steps
                     << " method=" << method_name
                     << " backend=" << lich::ExecutionSpace::name() << '\n';
           std::cout << std::setprecision(17)

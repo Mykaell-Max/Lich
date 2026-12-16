@@ -152,6 +152,66 @@ bool unit_tests() {
   return passed;
 }
 
+bool same_cells(const std::vector<Conserved>& left,
+                const std::vector<Conserved>& right) {
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (!(left[i].D == right[i].D && left[i].Sx == right[i].Sx &&
+          left[i].Sy == right[i].Sy && left[i].Sz == right[i].Sz &&
+          left[i].tau == right[i].tau)) return false;
+  }
+  return true;
+}
+
+bool rejected_stage_test(int stage) {
+  const GammaLaw eos{5.0 / 3.0};
+  const auto initial = lich::cases1d::entropy_wave(7);
+  constexpr Real final_time = 0.4;
+  Solver solver(7, 0, 1, eos, Boundary::periodic, 0.4, Method::plm_ssprk2);
+  Solver control(7, 0, 1, eos, Boundary::periodic, 0.4, Method::plm_ssprk2);
+  if (solver.load(initial).status != lich::solver1d::Status::ok ||
+      control.load(initial).status != lich::solver1d::Status::ok) return false;
+  lich::solver1d::Progress progress{};
+  const auto warm = solver.advance(final_time);
+  if (!progress.accept(warm, final_time)) return false;
+  const auto saved = solver.cells();
+  const Real accepted_time = progress.time;
+  const int accepted_steps = progress.accepted_steps;
+  const Real remaining = final_time - progress.time;
+
+  solver.set_test_fault_stage(stage);
+  const auto rejected = solver.advance(remaining);
+  const bool recorded = progress.accept(rejected, final_time);
+  const bool retained = same_cells(saved, solver.cells());
+  const bool clock_unchanged = progress.time == accepted_time &&
+      progress.accepted_steps == accepted_steps;
+  solver.set_test_fault_stage(0);
+  const auto resumed = solver.advance(remaining);
+  const bool resumed_accepted = progress.accept(resumed, final_time);
+
+  const auto reference_warm = control.advance(final_time);
+  const auto reference_next = control.advance(remaining);
+  const bool same_as_control = reference_warm.failure.status ==
+          lich::solver1d::Status::ok &&
+      reference_next.failure.status == lich::solver1d::Status::ok &&
+      same_cells(solver.cells(), control.cells());
+  const bool passed = warm.failure.status == lich::solver1d::Status::ok &&
+      rejected.failure.status == lich::solver1d::Status::physics_failure &&
+      rejected.failure.physics == lich::srhd::Status::invalid_conserved &&
+      rejected.failure.stage == stage && rejected.failure.index == 0 &&
+      !recorded && retained && clock_unchanged &&
+      accepted_time > 0 && accepted_steps == 1 &&
+      progress.accepted_steps == accepted_steps + 1 &&
+      progress.time > accepted_time && resumed_accepted && same_as_control;
+  std::cout << "M4 U05 rejected_stage=" << stage
+            << " physics=" << static_cast<int>(rejected.failure.physics)
+            << " cell_unchanged=" << (retained ? "PASS" : "FAIL")
+            << " clock_unchanged=" << (clock_unchanged ? "PASS" : "FAIL")
+            << " resumed_matches_control=" << (same_as_control ? "PASS" : "FAIL")
+            << " result=" << (passed ? "PASS" : "FAIL") << '\n';
+  return check(passed, "M4 U05 intermediate/final rejection rollback");
+}
+
 bool uniform_test() {
   const GammaLaw eos{5.0 / 3.0};
   const Primitive uniform{1, 0.3, 0.1, -0.05, 1};
@@ -315,13 +375,19 @@ int main(int argc, char* argv[]) {
       else if (!(dump("smooth", s.cells) && dump("blast1", b1.cells) &&
                  dump("blast2", b2.cells))) result = 1;
     } else if (unit_mode) {
-      result = unit_tests() && uniform_test() ? 0 : 1;
+      const bool a = unit_tests();
+      const bool b = rejected_stage_test(1);
+      const bool c = rejected_stage_test(2);
+      const bool d = uniform_test();
+      result = a && b && c && d ? 0 : 1;
     } else {
       const bool a = unit_tests();
-      const bool b = uniform_test();
-      const bool c = smooth_test();
-      const bool d = blast_test();
-      result = a && b && c && d ? 0 : 1;
+      const bool b = rejected_stage_test(1);
+      const bool c = rejected_stage_test(2);
+      const bool d = uniform_test();
+      const bool e = smooth_test();
+      const bool f = blast_test();
+      result = a && b && c && d && e && f ? 0 : 1;
     }
   }
   Kokkos::finalize();

@@ -38,6 +38,23 @@ struct Step {
   Totals before{}, after{}, boundary_change{};
 };
 
+// Host-side bookkeeping shared by the executable and rejection regression.
+struct Progress {
+  Real time = 0;
+  int accepted_steps = 0;
+
+  bool accept(const Step& step, Real final_time) {
+    if (step.failure.status != Status::ok) return false;
+    const Real remaining = final_time - time;
+    const Real next_time = time + step.dt;
+    if (!(remaining > 0 && step.dt > 0 && step.dt <= remaining &&
+          next_time > time && std::isfinite(next_time))) return false;
+    time = step.dt == remaining ? final_time : next_time;
+    ++accepted_steps;
+    return true;
+  }
+};
+
 struct FaceFlux {
   srhd::Status status;
   Conserved value;
@@ -136,6 +153,11 @@ class Solver {
   int size() const { return n_; }
   Real dx() const { return dx_; }
   Real center(int i) const { return x0_ + (i + 0.5) * dx_; }
+
+#if defined(LICH_TEST_STAGE_FAULTS)
+  // Available only to the dedicated M4 test target; absent from production.
+  void set_test_fault_stage(int stage) { test_fault_stage_ = stage; }
+#endif
 
   Failure load(const std::vector<Primitive>& initial) {
     loaded_ = false;
@@ -401,6 +423,9 @@ class Solver {
     auto final = final_;
     auto faces = faces_;
     const Real ratio = step.dt / dx_;
+#if defined(LICH_TEST_STAGE_FAULTS)
+    const int test_fault_stage = test_fault_stage_;
+#endif
     Kokkos::parallel_for("plm_stage1", Kokkos::RangePolicy<ExecutionSpace>(0, n),
                          KOKKOS_LAMBDA(int i) {
       const Conserved u = original(i + 1);
@@ -410,9 +435,15 @@ class Solver {
                               u.Sy - ratio * (f1.Sy - f0.Sy),
                               u.Sz - ratio * (f1.Sz - f0.Sz),
                               u.tau - ratio * (f1.tau - f0.tau)};
-      const auto recovered = srhd::recover(updated, eos);
+#if defined(LICH_TEST_STAGE_FAULTS)
+      const Conserved checked = test_fault_stage == 1 && i == 0
+          ? Conserved{0, 0, 0, 0, 0} : updated;
+#else
+      const Conserved checked = updated;
+#endif
+      const auto recovered = srhd::recover(checked, eos);
       cell_status(i) = static_cast<int>(recovered.status);
-      if (recovered.status == srhd::Status::ok) stage1(i + 1) = updated;
+      if (recovered.status == srhd::Status::ok) stage1(i + 1) = checked;
     });
     step.failure = inspect_cell_status(n, 1);
     if (step.failure.status != Status::ok) return step;
@@ -429,9 +460,15 @@ class Solver {
                             u.Sz - ratio * (f1.Sz - f0.Sz),
                             u.tau - ratio * (f1.tau - f0.tau)};
       const Conserved updated = ssprk2_average(original(i + 1), euler);
-      const auto recovered = srhd::recover(updated, eos);
+#if defined(LICH_TEST_STAGE_FAULTS)
+      const Conserved checked = test_fault_stage == 2 && i == 0
+          ? Conserved{0, 0, 0, 0, 0} : updated;
+#else
+      const Conserved checked = updated;
+#endif
+      const auto recovered = srhd::recover(checked, eos);
       cell_status(i) = static_cast<int>(recovered.status);
-      if (recovered.status == srhd::Status::ok) final(i + 1) = updated;
+      if (recovered.status == srhd::Status::ok) final(i + 1) = checked;
     });
     step.failure = inspect_cell_status(n, 2);
     if (step.failure.status != Status::ok) return step;
@@ -461,6 +498,9 @@ class Solver {
   Kokkos::View<Conserved*, MemorySpace> final_;
   Kokkos::View<Primitive*, MemorySpace> primitives_;
   Kokkos::View<PrimitiveSlope*, MemorySpace> slopes_;
+#if defined(LICH_TEST_STAGE_FAULTS)
+  int test_fault_stage_ = 0;
+#endif
 };
 
 }  // namespace lich::solver1d

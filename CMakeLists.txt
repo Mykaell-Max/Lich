@@ -33,6 +33,7 @@ if(LICH_BUILD_TESTS)
   add_test(NAME lich_solver COMMAND lich_solver_test)
   add_executable(lich_solver_m4_test tests/solver1d_m4_test.cpp)
   target_link_libraries(lich_solver_m4_test PRIVATE lich_core)
+  target_compile_definitions(lich_solver_m4_test PRIVATE LICH_TEST_STAGE_FAULTS=1)
   add_test(NAME lich_solver_m4 COMMAND lich_solver_m4_test)
 endif()
 
