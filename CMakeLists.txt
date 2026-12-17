@@ -49,10 +49,15 @@ if(LICH_BUILD_TESTS)
   if(LICH_ENABLE_MPI)
     add_executable(lich_mpi_halo_z_test tests/mpi_halo_z_test.cpp)
     target_link_libraries(lich_mpi_halo_z_test PRIVATE lich_core MPI::MPI_CXX)
+    add_executable(lich_mpi_step_control_test tests/mpi_step_control_test.cpp)
+    target_link_libraries(lich_mpi_step_control_test PRIVATE lich_core MPI::MPI_CXX)
     foreach(rank_count 1 2 4)
       add_test(NAME lich_mpi_halo_z_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
                 $<TARGET_FILE:lich_mpi_halo_z_test>)
+      add_test(NAME lich_mpi_step_control_${rank_count}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
+                $<TARGET_FILE:lich_mpi_step_control_test>)
     endforeach()
   endif()
 endif()
