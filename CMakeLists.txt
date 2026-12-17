@@ -157,4 +157,22 @@ if(LICH_BUILD_BENCHMARKS)
   target_link_libraries(lich_triad PRIVATE lich_core)
   add_executable(lich_solver3d_bench benchmarks/solver/solver3d.cpp)
   target_link_libraries(lich_solver3d_bench PRIVATE lich_core)
+  if(LICH_ENABLE_MPI)
+    if(NOT LICH_SOURCE_REVISION)
+      find_package(Git QUIET)
+      if(Git_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+          OUTPUT_VARIABLE LICH_SOURCE_REVISION
+          OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      endif()
+    endif()
+    if(NOT LICH_SOURCE_REVISION)
+      message(FATAL_ERROR "Set LICH_SOURCE_REVISION for reproducible MPI benchmarks")
+    endif()
+    add_executable(lich_mpi_solver3d_bench benchmarks/solver/mpi_solver3d.cpp)
+    target_link_libraries(lich_mpi_solver3d_bench PRIVATE lich_core MPI::MPI_CXX)
+    target_compile_definitions(lich_mpi_solver3d_bench
+      PRIVATE LICH_SOURCE_REVISION="${LICH_SOURCE_REVISION}")
+  endif()
 endif()
