@@ -53,6 +53,8 @@ if(LICH_BUILD_TESTS)
     target_link_libraries(lich_mpi_step_control_test PRIVATE lich_core MPI::MPI_CXX)
     add_executable(lich_mpi_face_physics_z_test tests/mpi_face_physics_z_test.cpp)
     target_link_libraries(lich_mpi_face_physics_z_test PRIVATE lich_core MPI::MPI_CXX)
+    add_executable(lich_mpi_kokkos_halo_z_test tests/mpi_kokkos_halo_z_test.cpp)
+    target_link_libraries(lich_mpi_kokkos_halo_z_test PRIVATE lich_core MPI::MPI_CXX)
     foreach(rank_count 1 2 4)
       add_test(NAME lich_mpi_halo_z_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
@@ -63,6 +65,9 @@ if(LICH_BUILD_TESTS)
       add_test(NAME lich_mpi_face_physics_z_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
                 $<TARGET_FILE:lich_mpi_face_physics_z_test>)
+      add_test(NAME lich_mpi_kokkos_halo_z_${rank_count}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
+                $<TARGET_FILE:lich_mpi_kokkos_halo_z_test>)
     endforeach()
   endif()
 endif()
