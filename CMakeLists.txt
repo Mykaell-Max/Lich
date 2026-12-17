@@ -100,6 +100,17 @@ if(LICH_BUILD_TESTS)
         PRIVATE lich_core MPI::MPI_CXX HDF5::HDF5)
       target_compile_definitions(lich_mpi_hdf5_roundtrip_test
         PRIVATE LICH_SOURCE_REVISION="${LICH_SOURCE_REVISION}")
+      add_executable(lich_mpi_hdf5_restart_test
+        tests/mpi_hdf5_restart_test.cpp)
+      target_link_libraries(lich_mpi_hdf5_restart_test
+        PRIVATE lich_core MPI::MPI_CXX HDF5::HDF5)
+      target_compile_definitions(lich_mpi_hdf5_restart_test
+        PRIVATE LICH_SOURCE_REVISION="${LICH_SOURCE_REVISION}")
+      add_test(NAME lich_mpi_hdf5_restart_4
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                $<TARGET_FILE:lich_mpi_hdf5_restart_test>
+                "${CMAKE_CURRENT_BINARY_DIR}/m6-restart")
+      set_tests_properties(lich_mpi_hdf5_restart_4 PROPERTIES TIMEOUT 180)
     endif()
     if(LICH_ENABLE_CUDA_MPI_PROBE)
       add_executable(lich_mpi_cuda_transport_test tests/mpi_cuda_transport_test.cpp)

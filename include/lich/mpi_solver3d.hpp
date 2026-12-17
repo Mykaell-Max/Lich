@@ -113,6 +113,63 @@ class HostStagedSolver3D {
     return vote;
   }
 
+  // Publish an already accepted checkpoint without a primitive roundtrip.
+  // All ranks must agree on the checkpoint clock before any View is changed.
+  FailureVote restore_conserved(const std::vector<Conserved>& owned,
+                                Real checkpoint_time, int checkpoint_steps) {
+    Failure local{};
+    if (!valid_config() ||
+        owned.size() != static_cast<std::size_t>(slab_.count) * nx_ * ny_ ||
+        !(checkpoint_time >= 0) || !std::isfinite(checkpoint_time) ||
+        checkpoint_steps < 0 ||
+        (checkpoint_time == 0) != (checkpoint_steps == 0))
+      local.status = Status::invalid_configuration;
+    auto vote = collective_failure(local, comm_);
+    if (vote.status != ControlStatus::ok || vote.rank >= 0) return vote;
+    if (!common_config())
+      return collective_failure({Status::invalid_configuration}, comm_);
+
+    Real min_time = 0, max_time = 0;
+    int min_steps = 0, max_steps = 0;
+    if (MPI_Allreduce(&checkpoint_time, &min_time, 1, MPI_DOUBLE, MPI_MIN,
+                      comm_) != MPI_SUCCESS ||
+        MPI_Allreduce(&checkpoint_time, &max_time, 1, MPI_DOUBLE, MPI_MAX,
+                      comm_) != MPI_SUCCESS ||
+        MPI_Allreduce(&checkpoint_steps, &min_steps, 1, MPI_INT, MPI_MIN,
+                      comm_) != MPI_SUCCESS ||
+        MPI_Allreduce(&checkpoint_steps, &max_steps, 1, MPI_INT, MPI_MAX,
+                      comm_) != MPI_SUCCESS)
+      return {ControlStatus::mpi_failure};
+    if (min_time != max_time || min_steps != max_steps)
+      return {ControlStatus::invalid_input};
+
+    auto host = Kokkos::create_mirror(cells_);
+    for (int k = 0; k < slab_.count + 4; ++k)
+      for (int j = 0; j < ny_ + 2; ++j)
+        for (int i = 0; i < nx_ + 2; ++i) host(k, j, i) = {};
+    for (int k = 0; k < slab_.count && local.status == Status::ok; ++k)
+      for (int j = 0; j < ny_ && local.status == Status::ok; ++j)
+        for (int i = 0; i < nx_; ++i) {
+          const auto u = owned[(static_cast<std::size_t>(k) * ny_ + j) * nx_ + i];
+          const auto recovered = srhd::recover(u, eos_);
+          if (recovered.status != srhd::Status::ok) {
+            local = {Status::invalid_initial_state, recovered.status,
+                     0, -1, i, j, slab_.begin + k};
+            break;
+          }
+          host(k + 2, j + 1, i + 1) = u;
+        }
+    vote = collective_failure(local, comm_);
+    if (vote.status != ControlStatus::ok || vote.rank >= 0) return vote;
+    Kokkos::deep_copy(cells_, host);
+    Kokkos::deep_copy(stage1_, cells_);
+    Kokkos::deep_copy(final_, cells_);
+    loaded_ = true;
+    time_ = checkpoint_time;
+    accepted_steps_ = checkpoint_steps;
+    return vote;
+  }
+
   std::vector<Conserved> cells() const {
     if (!loaded_) return {};
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, cells_);
