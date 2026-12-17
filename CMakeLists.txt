@@ -5,12 +5,17 @@ option(LICH_BUILD_TESTS "Build CTest smoke tests" ON)
 option(LICH_BUILD_BENCHMARKS "Build Kokkos microbenchmarks" ON)
 option(LICH_ENABLE_MPI "Enable optional MPI targets" OFF)
 option(LICH_ENABLE_HDF5 "Enable HDF5 integration (future milestone)" OFF)
+option(LICH_ENABLE_CUDA_MPI_PROBE "Build the opt-in two-rank CUDA/MPI transport probe" OFF)
 
 if(LICH_ENABLE_HDF5)
   message(FATAL_ERROR "Parallel HDF5 integration is reserved for a later M6 stage")
 endif()
 
 find_package(Kokkos 5 CONFIG REQUIRED)
+if(LICH_ENABLE_CUDA_MPI_PROBE AND
+   (NOT LICH_BUILD_TESTS OR NOT LICH_ENABLE_MPI OR NOT Kokkos_ENABLE_CUDA))
+  message(FATAL_ERROR "CUDA/MPI probe requires tests, MPI and CUDA-enabled Kokkos")
+endif()
 if(LICH_ENABLE_MPI)
   find_package(MPI COMPONENTS CXX REQUIRED)
 endif()
@@ -60,6 +65,14 @@ if(LICH_BUILD_TESTS)
     add_executable(lich_mpi_solver3d_test tests/mpi_solver3d_test.cpp)
     target_link_libraries(lich_mpi_solver3d_test PRIVATE lich_core MPI::MPI_CXX)
     target_compile_definitions(lich_mpi_solver3d_test PRIVATE LICH_TEST_MPI_STAGE_FAULTS=1)
+    if(LICH_ENABLE_CUDA_MPI_PROBE)
+      add_executable(lich_mpi_cuda_transport_test tests/mpi_cuda_transport_test.cpp)
+      target_link_libraries(lich_mpi_cuda_transport_test PRIVATE lich_core MPI::MPI_CXX)
+      add_test(NAME lich_mpi_cuda_transport_2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                $<TARGET_FILE:lich_mpi_cuda_transport_test>)
+      set_tests_properties(lich_mpi_cuda_transport_2 PROPERTIES TIMEOUT 90)
+    endif()
     foreach(rank_count 1 2 4)
       add_test(NAME lich_mpi_halo_z_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
