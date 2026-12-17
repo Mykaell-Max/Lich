@@ -3,14 +3,17 @@ project(Lich VERSION 0.1.0 LANGUAGES CXX)
 
 option(LICH_BUILD_TESTS "Build CTest smoke tests" ON)
 option(LICH_BUILD_BENCHMARKS "Build Kokkos microbenchmarks" ON)
-option(LICH_ENABLE_MPI "Enable MPI integration (future milestone)" OFF)
+option(LICH_ENABLE_MPI "Enable optional MPI targets" OFF)
 option(LICH_ENABLE_HDF5 "Enable HDF5 integration (future milestone)" OFF)
 
-if(LICH_ENABLE_MPI OR LICH_ENABLE_HDF5)
-  message(FATAL_ERROR "MPI and HDF5 integration are reserved for a later milestone")
+if(LICH_ENABLE_HDF5)
+  message(FATAL_ERROR "Parallel HDF5 integration is reserved for a later M6 stage")
 endif()
 
 find_package(Kokkos 5 CONFIG REQUIRED)
+if(LICH_ENABLE_MPI)
+  find_package(MPI COMPONENTS CXX REQUIRED)
+endif()
 
 add_library(lich_core INTERFACE)
 target_compile_features(lich_core INTERFACE cxx_std_20)
@@ -43,6 +46,15 @@ if(LICH_BUILD_TESTS)
   target_link_libraries(lich_solver3d_test PRIVATE lich_core)
   target_compile_definitions(lich_solver3d_test PRIVATE LICH_TEST_3D_STAGE_FAULTS=1)
   add_test(NAME lich_solver3d COMMAND lich_solver3d_test)
+  if(LICH_ENABLE_MPI)
+    add_executable(lich_mpi_halo_z_test tests/mpi_halo_z_test.cpp)
+    target_link_libraries(lich_mpi_halo_z_test PRIVATE lich_core MPI::MPI_CXX)
+    foreach(rank_count 1 2 4)
+      add_test(NAME lich_mpi_halo_z_${rank_count}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
+                $<TARGET_FILE:lich_mpi_halo_z_test>)
+    endforeach()
+  endif()
 endif()
 
 if(LICH_BUILD_BENCHMARKS)
