@@ -35,6 +35,15 @@ struct Metadata {
 
 enum class Status { ok, invalid_input, io_error, metadata_mismatch, checksum_mismatch };
 
+// Optional per-rank observation of the /conserved transfer. The requested
+// collective mode alone does not establish the mode HDF5 actually used.
+struct TransferObservation {
+  bool queried = false;
+  H5D_mpio_actual_io_mode_t actual_mode = H5D_MPIO_NO_COLLECTIVE;
+  std::uint32_t local_no_collective_cause = 0;
+  std::uint32_t global_no_collective_cause = 0;
+};
+
 namespace detail {
 
 struct Id {
@@ -168,7 +177,8 @@ inline bool dataset(hid_t file, const char* name, bool writing,
                     int dimensions, const hsize_t* full,
                     const hsize_t* offset, const hsize_t* count,
                     hid_t file_type, hid_t memory_type, void* buffer,
-                    bool root_only, int rank, MPI_Comm comm) {
+                    bool root_only, int rank, MPI_Comm comm,
+                    TransferObservation* observation = nullptr) {
   Id created_space(writing ? H5Screate_simple(dimensions, full, nullptr) : -1,
                    H5Sclose);
   if (writing && !all(created_space.value >= 0, comm)) return false;
@@ -206,13 +216,26 @@ inline bool dataset(hid_t file, const char* name, bool writing,
                  transfer, buffer)
       : H5Dread(data, memory_type, memory_space, file_space,
                 transfer, buffer);
+  bool observed = true;
+  if (moved >= 0 && observation) {
+    TransferObservation candidate{};
+    observed = H5Pget_mpio_actual_io_mode(
+        transfer, &candidate.actual_mode) >= 0 &&
+        H5Pget_mpio_no_collective_cause(
+            transfer, &candidate.local_no_collective_cause,
+            &candidate.global_no_collective_cause) >= 0;
+    if (observed) {
+      candidate.queried = true;
+      *observation = candidate;
+    }
+  }
   bool closed = transfer.finish();
   closed &= memory_space.finish();
   closed &= file_space.finish();
   closed &= actual_type.finish();
   closed &= data.finish();
   closed &= created_space.finish();
-  return all(moved >= 0 && closed, comm);
+  return all(moved >= 0 && observed && closed, comm);
 }
 
 inline bool manifest_dataset(hid_t file, const char* name, bool writing,
@@ -292,7 +315,9 @@ inline Id open_file(const std::string& path, bool writing, MPI_Comm comm) {
 
 inline Status write(const std::string& path, const Metadata& meta,
                     Slab slab, const std::vector<srhd::Conserved>& cells,
-                    MPI_Comm comm) {
+                    MPI_Comm comm,
+                    TransferObservation* observation = nullptr) {
+  if (observation) *observation = {};
   detail::Manifest manifest{};
   if (!detail::valid_input(meta, slab, cells.size(), comm, manifest))
     return Status::invalid_input;
@@ -325,7 +350,7 @@ inline Status write(const std::string& path, const Metadata& meta,
   const hsize_t count[4]{static_cast<hsize_t>(slab.count), full[1], full[2], 5};
   if (!detail::dataset(file, "/conserved", true, 4, full, offset, count,
                        H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, packed.data(),
-                       false, rank, comm)) return Status::io_error;
+                       false, rank, comm, observation)) return Status::io_error;
   std::int64_t complete = 1;
   if (!detail::manifest_dataset(file, "/complete", true, 1,
                                 H5T_STD_I64LE, H5T_NATIVE_INT64,
@@ -336,7 +361,9 @@ inline Status write(const std::string& path, const Metadata& meta,
 
 inline Status read(const std::string& path, const Metadata& expected,
                    Slab slab, std::vector<srhd::Conserved>& output,
-                   MPI_Comm comm) {
+                   MPI_Comm comm,
+                   TransferObservation* observation = nullptr) {
+  if (observation) *observation = {};
   detail::Manifest want{};
   const std::size_t count =
       static_cast<std::size_t>(slab.count) * expected.nx * expected.ny;
@@ -370,7 +397,7 @@ inline Status read(const std::string& path, const Metadata& expected,
   const hsize_t local[4]{static_cast<hsize_t>(slab.count), full[1], full[2], 5};
   if (!detail::dataset(file, "/conserved", false, 4, full, offset, local,
                        H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, packed.data(),
-                       false, rank, comm)) return Status::io_error;
+                       false, rank, comm, observation)) return Status::io_error;
   auto candidate = detail::unpack(packed);
   std::array<std::uint64_t, 5> computed{};
   if (!detail::global_checksum(candidate, slab, expected.nx, expected.ny,

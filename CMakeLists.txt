@@ -174,5 +174,12 @@ if(LICH_BUILD_BENCHMARKS)
     target_link_libraries(lich_mpi_solver3d_bench PRIVATE lich_core MPI::MPI_CXX)
     target_compile_definitions(lich_mpi_solver3d_bench
       PRIVATE LICH_SOURCE_REVISION="${LICH_SOURCE_REVISION}")
+    if(LICH_ENABLE_HDF5)
+      add_executable(lich_mpi_hdf5_io_bench benchmarks/solver/mpi_hdf5_io.cpp)
+      target_link_libraries(lich_mpi_hdf5_io_bench
+        PRIVATE lich_core MPI::MPI_CXX HDF5::HDF5)
+      target_compile_definitions(lich_mpi_hdf5_io_bench
+        PRIVATE LICH_SOURCE_REVISION="${LICH_SOURCE_REVISION}")
+    endif()
   endif()
 endif()
