@@ -1,6 +1,7 @@
 #pragma once
 
 #include <lich/solver3d.hpp>
+#include <lich/mpi_timing.hpp>
 
 #include <mpi.h>
 
@@ -21,7 +22,9 @@ struct FailureVote {
 
 // All ranks call this after the same stage. The lowest failing rank supplies
 // one complete failure record; a clean vote returns rank=-1 on every rank.
-inline FailureVote collective_failure(solver3d::Failure local, MPI_Comm comm) {
+inline FailureVote collective_failure(solver3d::Failure local, MPI_Comm comm,
+                                      Timing* timing = nullptr) {
+  ScopedTiming measured(timing ? &timing->collectives : nullptr);
   int rank = -1;
   if (MPI_Comm_rank(comm, &rank) != MPI_SUCCESS)
     return {ControlStatus::mpi_failure};
@@ -52,7 +55,8 @@ struct GlobalStep {
 // Check common time/CFL inputs before a global maximum; every rank then uses
 // the same dt. Invalid rate or mismatched clock/CFL rejects the whole call.
 inline GlobalStep global_cfl(Real local_max_rate, Real remaining, Real cfl,
-                             MPI_Comm comm) {
+                             MPI_Comm comm, Timing* timing = nullptr) {
+  ScopedTiming measured(timing ? &timing->collectives : nullptr);
   const int local_valid = std::isfinite(local_max_rate) && local_max_rate > 0 &&
                           std::isfinite(remaining) && remaining > 0 &&
                           std::isfinite(cfl) && cfl > 0;
@@ -85,7 +89,9 @@ struct GlobalTotals {
 };
 
 // Reduce integrated conserved totals or outer-boundary budgets componentwise.
-inline GlobalTotals global_totals(srhd::Conserved local, MPI_Comm comm) {
+inline GlobalTotals global_totals(srhd::Conserved local, MPI_Comm comm,
+                                  Timing* timing = nullptr) {
+  ScopedTiming measured(timing ? &timing->collectives : nullptr);
   const std::array<Real, 5> input{local.D, local.Sx, local.Sy, local.Sz,
                                    local.tau};
   int local_valid = 1;

@@ -84,13 +84,16 @@ int main(int argc, char* argv[]) {
   int rank = -1, ranks = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-  const bool strong = argc == 2 && std::string(argv[1]) == "strong";
-  const bool weak = argc == 2 && std::string(argv[1]) == "weak";
-  bool ok = (strong || weak) && (ranks == 1 || ranks == 2 || ranks == 4);
+  const bool components = argc == 3 && std::string(argv[2]) == "--components";
+  const bool arguments_valid = argc == 2 || components;
+  const bool strong = argc >= 2 && std::string(argv[1]) == "strong";
+  const bool weak = argc >= 2 && std::string(argv[1]) == "weak";
+  bool ok = arguments_valid && (strong || weak) &&
+            (ranks == 1 || ranks == 2 || ranks == 4);
   if (!all(ok)) {
     if (rank == 0)
       std::cerr << "usage: mpiexec -n {1,2,4} lich_mpi_solver3d_bench"
-                   " {strong|weak}\n";
+                   " {strong|weak} [--components]\n";
     Kokkos::finalize();
     MPI_Finalize();
     return 2;
@@ -107,11 +110,16 @@ int main(int argc, char* argv[]) {
       Boundary::periodic, Boundary::periodic};
   constexpr int trials = 5, timed_steps = 5;
   std::array<double, trials> elapsed{}, initialized{}, warmed{}, budgets{};
+  std::array<std::array<double, 6>, trials> component_max{}, component_mean{};
+  std::array<std::array<double, 6>, trials> component_wall_rank{};
+  std::array<int, trials> wall_rank{};
   for (int trial = 0; trial < trials; ++trial) {
     const double init_start = MPI_Wtime();
+    lich::distributed::Timing measured{};
     Solver solver(nx, ny, nz, 0, 1, 0, 1, 0, z1,
                   {5.0 / 3.0}, periodic, 0.4,
-                  Mode::spatial_four_velocity, MPI_COMM_WORLD);
+                  Mode::spatial_four_velocity, MPI_COMM_WORLD,
+                  components ? &measured : nullptr);
     const auto values = initial(solver.slab(), nx, ny, cells_per_period_z);
     const auto load = solver.load(values);
     initialized[trial] = MPI_Wtime() - init_start;
@@ -127,6 +135,7 @@ int main(int argc, char* argv[]) {
     if (!all(ok)) break;
     Real budget = defect(warmup.before, warmup.after,
                          warmup.boundary_change);
+    measured = {};
 
     MPI_Barrier(MPI_COMM_WORLD);
     const double start = MPI_Wtime();
@@ -146,10 +155,34 @@ int main(int argc, char* argv[]) {
     if (!all(ok)) break;
     initialized[trial] = maximum(initialized[trial]);
     warmed[trial] = maximum(warmed[trial]);
-    elapsed[trial] = maximum(elapsed[trial]);
+    const double local_elapsed = elapsed[trial];
+    elapsed[trial] = maximum(local_elapsed);
     budgets[trial] = maximum(budget);
+    if (components) {
+      const std::array<double, 6> local{
+          measured.physics, measured.halo_staging, measured.mpi_exchange,
+          measured.collectives, measured.synchronization,
+          measured.diagnostics};
+      std::vector<double> rank_elapsed(static_cast<std::size_t>(ranks));
+      const int gather_status = MPI_Allgather(&local_elapsed, 1, MPI_DOUBLE,
+          rank_elapsed.data(), 1, MPI_DOUBLE, MPI_COMM_WORLD);
+      wall_rank[trial] = static_cast<int>(std::max_element(
+          rank_elapsed.begin(), rank_elapsed.end()) - rank_elapsed.begin());
+      component_wall_rank[trial] = local;
+      const int wall_status = MPI_Bcast(component_wall_rank[trial].data(),
+          6, MPI_DOUBLE, wall_rank[trial], MPI_COMM_WORLD);
+      std::array<double, 6> sum{};
+      const int max_status = MPI_Allreduce(local.data(),
+          component_max[trial].data(), 6, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+      const int sum_status = MPI_Allreduce(local.data(), sum.data(), 6,
+          MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      if (gather_status != MPI_SUCCESS || wall_status != MPI_SUCCESS ||
+          max_status != MPI_SUCCESS || sum_status != MPI_SUCCESS) ok = false;
+      for (int c = 0; c < 6; ++c)
+        component_mean[trial][c] = sum[c] / ranks;
+    }
     ok = initialized[trial] >= 0 && warmed[trial] >= 0 &&
-         elapsed[trial] > 0 && budgets[trial] <= 1e-10;
+         elapsed[trial] > 0 && budgets[trial] <= 1e-10 && ok;
     if (!all(ok)) break;
     if (rank == 0)
       std::cout << "progress=" << trial + 1 << '/' << trials
@@ -188,6 +221,7 @@ int main(int argc, char* argv[]) {
                 << " trials=" << trials
                 << " warmup_steps=1 timed_steps=" << timed_steps
                 << " timing=advance_host_inclusive_max_rank"
+                << " components=" << (components ? "yes" : "no")
                 << " hdf5_in_timing=no result=PASS\n";
       for (int trial = 0; trial < trials; ++trial)
         std::cout << "trial=" << trial
@@ -196,6 +230,22 @@ int main(int argc, char* argv[]) {
                   << " init_max_s=" << initialized[trial]
                   << " warmup_max_s=" << warmed[trial]
                   << " budget_max=" << budgets[trial] << '\n';
+      if (components)
+        for (int trial = 0; trial < trials; ++trial) {
+          std::cout << "component_trial=" << trial
+                    << " wall_rank=" << wall_rank[trial];
+          constexpr std::array<const char*, 6> names{
+              "physics", "halo_staging", "mpi_exchange",
+              "collectives", "synchronization", "diagnostics"};
+          for (int c = 0; c < 6; ++c)
+            std::cout << ' ' << names[c] << "_max_s="
+                      << component_max[trial][c]
+                      << ' ' << names[c] << "_mean_s="
+                      << component_mean[trial][c]
+                      << ' ' << names[c] << "_wall_rank_s="
+                      << component_wall_rank[trial][c];
+          std::cout << '\n';
+        }
       std::cout << "summary kind=" << (strong ? "strong" : "weak")
                 << " ranks=" << ranks
                 << " min_s=" << sorted.front()

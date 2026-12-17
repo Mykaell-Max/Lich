@@ -356,6 +356,56 @@ bool config_fixture(int rank, int ranks, MPI_Comm comm) {
          solver.accepted_steps() == 0;
 }
 
+bool timing_invariance_fixture(MPI_Comm comm) {
+  constexpr int cells_y = nx;
+  lich::distributed::Timing timing{};
+  lich::distributed::HostStagedSolver3D baseline(
+      nx, cells_y, nz, 0, 1, 0, 1, 0, 1, eos, periodic, 0.4,
+      Mode::spatial_four_velocity, comm);
+  lich::distributed::HostStagedSolver3D measured(
+      nx, cells_y, nz, 0, 1, 0, 1, 0, 1, eos, periodic, 0.4,
+      Mode::spatial_four_velocity, comm, &timing);
+  const auto initial = nonuniform_initial(false, cells_y);
+  const auto slab = baseline.slab();
+  const auto first = initial.begin() +
+      static_cast<std::size_t>(slab.begin) * cells_y * nx;
+  const std::vector<Primitive> local(
+      first, first + static_cast<std::size_t>(slab.count) * cells_y * nx);
+  const auto a_load = baseline.load(local);
+  const auto b_load = measured.load(local);
+  bool ok = a_load.status == lich::distributed::ControlStatus::ok &&
+            b_load.status == lich::distributed::ControlStatus::ok &&
+            a_load.rank < 0 && b_load.rank < 0;
+  int all_ready = 0;
+  const int ready = ok;
+  MPI_Allreduce(&ready, &all_ready, 1, MPI_INT, MPI_MIN, comm);
+  if (!all_ready) return false;
+  timing = {};
+  const auto a = baseline.advance(0.05);
+  const auto b = measured.advance(0.05);
+  ok &= a.accepted && b.accepted &&
+        a.control == lich::distributed::ControlStatus::ok &&
+        b.control == lich::distributed::ControlStatus::ok &&
+        a.dt == b.dt && a.max_rate == b.max_rate &&
+        exact(a.before, b.before) && exact(a.after, b.after) &&
+        exact(a.boundary_change, b.boundary_change) &&
+        baseline.time() == measured.time() &&
+        baseline.accepted_steps() == measured.accepted_steps();
+  const auto a_cells = baseline.cells();
+  const auto b_cells = measured.cells();
+  ok &= a_cells.size() == b_cells.size();
+  if (a_cells.size() == b_cells.size())
+    for (std::size_t i = 0; i < a_cells.size(); ++i)
+      ok &= exact(a_cells[i], b_cells[i]);
+  const std::array<double, 6> categories{
+      timing.physics, timing.halo_staging, timing.mpi_exchange,
+      timing.collectives, timing.synchronization, timing.diagnostics};
+  for (double value : categories) ok &= std::isfinite(value) && value >= 0;
+  ok &= timing.physics > 0 && timing.collectives > 0 &&
+        timing.diagnostics > 0;
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -369,16 +419,18 @@ int main(int argc, char* argv[]) {
   const bool rollback1 = rejection_fixture(1, rank, ranks, MPI_COMM_WORLD);
   const bool rollback2 = rejection_fixture(2, rank, ranks, MPI_COMM_WORLD);
   const bool config = config_fixture(rank, ranks, MPI_COMM_WORLD);
+  const bool timing_invariance = timing_invariance_fixture(MPI_COMM_WORLD);
   const auto smooth_primitive =
       nonuniform_fixture(false, Mode::primitive_velocity, MPI_COMM_WORLD);
   const auto smooth_four =
       nonuniform_fixture(false, Mode::spatial_four_velocity, MPI_COMM_WORLD);
   const auto blast =
       nonuniform_fixture(true, Mode::primitive_velocity, MPI_COMM_WORLD);
-  const std::array<int, 5> local_ok{primitive.ok, four.ok,
-                                     rollback1, rollback2, config};
-  std::array<int, 5> all_ok{};
-  MPI_Allreduce(local_ok.data(), all_ok.data(), 5, MPI_INT, MPI_MIN,
+  const std::array<int, 6> local_ok{primitive.ok, four.ok,
+                                     rollback1, rollback2, config,
+                                     timing_invariance};
+  std::array<int, 6> all_ok{};
+  MPI_Allreduce(local_ok.data(), all_ok.data(), 6, MPI_INT, MPI_MIN,
                 MPI_COMM_WORLD);
   Real local_errors[3]{std::max(primitive.field_error, four.field_error),
                        std::max(primitive.budget_error, four.budget_error),
@@ -395,8 +447,9 @@ int main(int argc, char* argv[]) {
               << " rollback1=" << (all_ok[2] ? "PASS" : "FAIL")
               << " rollback2=" << (all_ok[3] ? "PASS" : "FAIL")
               << " config=" << (all_ok[4] ? "PASS" : "FAIL")
+              << " timing_invariance=" << (all_ok[5] ? "PASS" : "FAIL")
               << " result=" << (all_ok[0] && all_ok[1] &&
-                                 all_ok[2] && all_ok[3] && all_ok[4]
+                                 all_ok[2] && all_ok[3] && all_ok[4] && all_ok[5]
                                      ? "PASS" : "FAIL") << '\n';
   const std::array<NonuniformCheck, 3> cases{smooth_primitive, smooth_four,
                                              blast};
@@ -435,6 +488,7 @@ int main(int argc, char* argv[]) {
   Kokkos::finalize();
   MPI_Finalize();
   return all_ok[0] && all_ok[1] && all_ok[2] && all_ok[3] && all_ok[4] &&
+         all_ok[5] &&
          nonuniform_ok
       ? 0 : 1;
 }

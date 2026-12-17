@@ -17,7 +17,7 @@ inline HaloStatus exchange_z_view_halos(
     solver3d::CellView view, int nx, int ny, Slab slab,
     solver3d::Boundary lower_boundary,
     solver3d::Boundary upper_boundary,
-    MPI_Comm comm, int tag_base = 600) {
+    MPI_Comm comm, int tag_base = 600, Timing* timing = nullptr) {
   int rank = -1, ranks = 0;
   if (MPI_Comm_rank(comm, &rank) != MPI_SUCCESS ||
       MPI_Comm_size(comm, &ranks) != MPI_SUCCESS)
@@ -45,32 +45,51 @@ inline HaloStatus exchange_z_view_halos(
       view.extent(1) == static_cast<std::size_t>(ny + 2) &&
       view.extent(2) == static_cast<std::size_t>(nx + 2);
   int all_valid = 0;
-  if (MPI_Allreduce(&local_valid, &all_valid, 1, MPI_INT, MPI_MIN, comm) !=
-      MPI_SUCCESS) return HaloStatus::mpi_failure;
+  {
+    ScopedTiming measured(timing ? &timing->collectives : nullptr);
+    if (MPI_Allreduce(&local_valid, &all_valid, 1, MPI_INT, MPI_MIN, comm) !=
+        MPI_SUCCESS) return HaloStatus::mpi_failure;
+  }
   if (!all_valid) return HaloStatus::invalid_configuration;
 
-  Kokkos::fence();
-  auto host = Kokkos::create_mirror(view);
-  Kokkos::deep_copy(host, view);
+  {
+    ScopedTiming measured(timing ? &timing->synchronization : nullptr);
+    Kokkos::fence();
+  }
+  auto host = [&] {
+    ScopedTiming measured(timing ? &timing->halo_staging : nullptr);
+    auto mirror = Kokkos::create_mirror(view);
+    Kokkos::deep_copy(mirror, view);
+    return mirror;
+  }();
   const std::size_t plane = static_cast<std::size_t>(nx) * ny;
   std::vector<srhd::Conserved> wire(
       static_cast<std::size_t>(slab.count + 4) * plane);
-  for (int k = 0; k < slab.count + 4; ++k)
-    for (int j = 0; j < ny; ++j)
-      for (int i = 0; i < nx; ++i)
-        wire[(static_cast<std::size_t>(k) * ny + j) * nx + i] =
-            host(k, j + 1, i + 1);
+  {
+    ScopedTiming measured(timing ? &timing->halo_staging : nullptr);
+    for (int k = 0; k < slab.count + 4; ++k)
+      for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i)
+          wire[(static_cast<std::size_t>(k) * ny + j) * nx + i] =
+              host(k, j + 1, i + 1);
+  }
   const auto status = exchange_z_halos(wire, nx, ny, slab,
                                        lower_boundary, upper_boundary,
-                                       comm, tag_base);
+                                       comm, tag_base, timing);
   if (status != HaloStatus::ok) return status;
-  for (int k : {0, 1, slab.count + 2, slab.count + 3})
-    for (int j = 0; j < ny; ++j)
-      for (int i = 0; i < nx; ++i)
-        host(k, j + 1, i + 1) =
-            wire[(static_cast<std::size_t>(k) * ny + j) * nx + i];
-  Kokkos::deep_copy(view, host);
-  Kokkos::fence();
+  {
+    ScopedTiming measured(timing ? &timing->halo_staging : nullptr);
+    for (int k : {0, 1, slab.count + 2, slab.count + 3})
+      for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i)
+          host(k, j + 1, i + 1) =
+              wire[(static_cast<std::size_t>(k) * ny + j) * nx + i];
+    Kokkos::deep_copy(view, host);
+  }
+  {
+    ScopedTiming measured(timing ? &timing->synchronization : nullptr);
+    Kokkos::fence();
+  }
   return HaloStatus::ok;
 }
 

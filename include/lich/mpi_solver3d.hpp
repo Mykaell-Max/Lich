@@ -42,12 +42,13 @@ class HostStagedSolver3D {
   HostStagedSolver3D(int nx, int ny, int global_nz,
                      Real x0, Real x1, Real y0, Real y1, Real z0, Real z1,
                      srhd::GammaLaw eos, std::array<Boundary, 6> boundaries,
-                     Real cfl, Mode mode, MPI_Comm comm)
+                     Real cfl, Mode mode, MPI_Comm comm, Timing* timing = nullptr)
       : nx_(nx), ny_(ny), global_nz_(global_nz),
         dx_(nx > 0 ? (x1 - x0) / nx : 0),
         dy_(ny > 0 ? (y1 - y0) / ny : 0),
         dz_(global_nz > 0 ? (z1 - z0) / global_nz : 0),
-        eos_(eos), boundary_(boundaries), cfl_(cfl), mode_(mode), comm_(comm) {
+        eos_(eos), boundary_(boundaries), cfl_(cfl), mode_(mode),
+        comm_(comm), timing_(timing) {
     int rank = -1, ranks = 0;
     if (MPI_Comm_rank(comm_, &rank) != MPI_SUCCESS ||
         MPI_Comm_size(comm_, &ranks) != MPI_SUCCESS) return;
@@ -187,10 +188,10 @@ class HostStagedSolver3D {
     Failure initial{};
     if (!loaded_ || !(final_time > time_) || !std::isfinite(final_time))
       initial.status = Status::invalid_timestep;
-    auto vote = collective_failure(initial, comm_);
+    auto vote = collective_failure(initial, comm_, timing_);
     if (assign_vote(step, vote)) return step;
 
-    const auto before = global_totals(local_totals(cells_), comm_);
+    const auto before = global_totals(local_totals(cells_), comm_, timing_);
     if (before.status != ControlStatus::ok) {
       step.control = before.status;
       return step;
@@ -203,9 +204,10 @@ class HostStagedSolver3D {
       return step;
     }
     const auto rate = local_max_rate(first.primitive);
-    vote = collective_failure(rate.second, comm_);
+    vote = collective_failure(rate.second, comm_, timing_);
     if (assign_vote(step, vote)) return step;
-    const auto timing = global_cfl(rate.first, final_time - time_, cfl_, comm_);
+    const auto timing = global_cfl(rate.first, final_time - time_, cfl_,
+                                   comm_, timing_);
     if (timing.status != ControlStatus::ok) {
       step.control = timing.status;
       return step;
@@ -226,7 +228,7 @@ class HostStagedSolver3D {
     vote = update_candidate(cells_, stage1_, final_, second, step.dt, 2);
     if (assign_vote(step, vote)) return step;
 
-    const auto after = global_totals(local_totals(final_), comm_);
+    const auto after = global_totals(local_totals(final_), comm_, timing_);
     if (after.status != ControlStatus::ok) {
       step.control = after.status;
       return step;
@@ -239,7 +241,7 @@ class HostStagedSolver3D {
         weight * (edge0.Sy + edge1.Sy),
         weight * (edge0.Sz + edge1.Sz),
         weight * (edge0.tau + edge1.tau)};
-    const auto change = global_totals(local_change, comm_);
+    const auto change = global_totals(local_change, comm_, timing_);
     if (change.status != ControlStatus::ok) {
       step.control = change.status;
       return step;
@@ -327,6 +329,7 @@ class HostStagedSolver3D {
   }
 
   Conserved local_totals(View view) const {
+    ScopedTiming measured(timing_ ? &timing_->diagnostics : nullptr);
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, view);
     Conserved sum{};
     const Real volume = dx_ * dy_ * dz_;
@@ -346,37 +349,47 @@ class HostStagedSolver3D {
   Operator stage_fluxes(View input, int stage) const {
     Operator op{};
     const auto halo = exchange_z_view_halos(input, nx_, ny_, slab_,
-        boundary_[4], boundary_[5], comm_, 1000 + stage * 10);
+        boundary_[4], boundary_[5], comm_, 1000 + stage * 10, timing_);
     if (halo != HaloStatus::ok) {
       if (halo == HaloStatus::mpi_failure) op.control = ControlStatus::mpi_failure;
-      else op.vote = collective_failure({Status::invalid_configuration}, comm_);
+      else op.vote = collective_failure({Status::invalid_configuration}, comm_,
+                                        timing_);
       return op;
     }
-    if (fill_xy_ghosts(input, nx_, ny_, slab_.count, boundary_[0],
-                       boundary_[1], boundary_[2], boundary_[3]) !=
-        BoundaryStatus::ok) {
-      op.vote = collective_failure({Status::invalid_configuration}, comm_);
+    const auto boundary_status = fill_xy_ghosts(input, nx_, ny_, slab_.count,
+        boundary_[0], boundary_[1], boundary_[2], boundary_[3], timing_);
+    if (boundary_status != BoundaryStatus::ok) {
+      op.vote = collective_failure({Status::invalid_configuration}, comm_,
+                                    timing_);
       return op;
     }
-    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, input);
+    auto host = [&] {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, input);
+    }();
     const std::size_t size = static_cast<std::size_t>(slab_.count + 4) *
                              (ny_ + 2) * (nx_ + 2);
     op.primitive.resize(size);
     Failure failure{};
-    for (int k = 0; k < slab_.count + 4 && failure.status == Status::ok; ++k)
-      for (int j = 0; j < ny_ + 2 && failure.status == Status::ok; ++j)
-        for (int i = 0; i < nx_ + 2; ++i) {
-          const auto recovered = srhd::recover(host(k, j, i), eos_);
-          if (recovered.status != srhd::Status::ok) {
-            failure = {Status::physics_failure, recovered.status,
-                       stage, -1, i - 1, j - 1, slab_.begin + k - 2};
-            break;
+    {
+      ScopedTiming measured(timing_ ? &timing_->physics : nullptr);
+      for (int k = 0; k < slab_.count + 4 && failure.status == Status::ok; ++k)
+        for (int j = 0; j < ny_ + 2 && failure.status == Status::ok; ++j)
+          for (int i = 0; i < nx_ + 2; ++i) {
+            const auto recovered = srhd::recover(host(k, j, i), eos_);
+            if (recovered.status != srhd::Status::ok) {
+              failure = {Status::physics_failure, recovered.status,
+                         stage, -1, i - 1, j - 1, slab_.begin + k - 2};
+              break;
+            }
+            op.primitive[cell_index(k, j, i)] = recovered.value;
           }
-          op.primitive[cell_index(k, j, i)] = recovered.value;
-        }
-    op.vote = collective_failure(failure, comm_);
+    }
+    op.vote = collective_failure(failure, comm_, timing_);
     if (op.vote.status != ControlStatus::ok || op.vote.rank >= 0) return op;
 
+    {
+      ScopedTiming measured(timing_ ? &timing_->physics : nullptr);
     std::vector<Slope> sx(size), sy(size), sz(size);
     const auto& p = op.primitive;
     const auto q = [&](int k, int j, int i) {
@@ -503,37 +516,57 @@ class HostStagedSolver3D {
             op.fz[z_index(slab_.count, j, i)] =
                 owned.upper[static_cast<std::size_t>(j) * nx_ + i];
     }
-    op.vote = collective_failure(failure, comm_);
+    }
+    op.vote = collective_failure(failure, comm_, timing_);
     if (op.vote.status != ControlStatus::ok || op.vote.rank >= 0) return op;
 
     std::vector<Conserved> lower(static_cast<std::size_t>(nx_) * ny_);
     std::vector<Conserved> upper(static_cast<std::size_t>(nx_) * ny_);
-    for (int j = 0; j < ny_; ++j)
-      for (int i = 0; i < nx_; ++i) {
-        const auto idx = static_cast<std::size_t>(j) * nx_ + i;
-        lower[idx] = op.fz[z_index(0, j, i)];
-        upper[idx] = op.fz[z_index(slab_.count, j, i)];
-      }
+    {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      for (int j = 0; j < ny_; ++j)
+        for (int i = 0; i < nx_; ++i) {
+          const auto idx = static_cast<std::size_t>(j) * nx_ + i;
+          lower[idx] = op.fz[z_index(0, j, i)];
+          upper[idx] = op.fz[z_index(slab_.count, j, i)];
+        }
+    }
     const auto exchanged = exchange_owned_z_flux(lower, upper, nx_, ny_,
-                                                  slab_, comm_, 1200 + stage);
+                                                  slab_, comm_, 1200 + stage,
+                                                  timing_);
     if (exchanged != HaloStatus::ok) {
       op.control = exchanged == HaloStatus::mpi_failure
           ? ControlStatus::mpi_failure : ControlStatus::invalid_input;
       return op;
     }
-    for (int j = 0; j < ny_; ++j)
-      for (int i = 0; i < nx_; ++i)
-        op.fz[z_index(0, j, i)] = lower[static_cast<std::size_t>(j) * nx_ + i];
+    {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      for (int j = 0; j < ny_; ++j)
+        for (int i = 0; i < nx_; ++i)
+          op.fz[z_index(0, j, i)] = lower[static_cast<std::size_t>(j) * nx_ + i];
+    }
     return op;
   }
 
   FailureVote update_candidate(View original, View working, View destination,
                                const Operator& op, Real dt, int stage) const {
-    auto base = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, original);
-    auto current = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, working);
-    auto candidate = Kokkos::create_mirror(destination);
-    Kokkos::deep_copy(candidate, working);
+    auto base = [&] {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, original);
+    }();
+    auto current = [&] {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, working);
+    }();
+    auto candidate = [&] {
+      ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+      auto mirror = Kokkos::create_mirror(destination);
+      Kokkos::deep_copy(mirror, working);
+      return mirror;
+    }();
     Failure failure{};
+    {
+      ScopedTiming measured(timing_ ? &timing_->physics : nullptr);
     for (int k = 0; k < slab_.count && failure.status == Status::ok; ++k)
       for (int j = 0; j < ny_ && failure.status == Status::ok; ++j)
         for (int i = 0; i < nx_; ++i) {
@@ -556,15 +589,23 @@ class HostStagedSolver3D {
           }
           candidate(k + 2, j + 1, i + 1) = next;
         }
-    const auto vote = collective_failure(failure, comm_);
+    }
+    const auto vote = collective_failure(failure, comm_, timing_);
     if (vote.status == ControlStatus::ok && vote.rank < 0) {
-      Kokkos::deep_copy(destination, candidate);
-      Kokkos::fence();
+      {
+        ScopedTiming measured(timing_ ? &timing_->halo_staging : nullptr);
+        Kokkos::deep_copy(destination, candidate);
+      }
+      {
+        ScopedTiming measured(timing_ ? &timing_->synchronization : nullptr);
+        Kokkos::fence();
+      }
     }
     return vote;
   }
 
   std::pair<Real, Failure> local_max_rate(const std::vector<Primitive>& p) const {
+    ScopedTiming measured(timing_ ? &timing_->physics : nullptr);
     Real maximum = 0;
     for (int k = 0; k < slab_.count; ++k)
       for (int j = 0; j < ny_; ++j)
@@ -595,6 +636,7 @@ class HostStagedSolver3D {
   }
 
   Conserved edge_difference(const Operator& op) const {
+    ScopedTiming measured(timing_ ? &timing_->diagnostics : nullptr);
     Conserved result{};
     for (int k = 0; k < slab_.count; ++k)
       for (int j = 0; j < ny_; ++j)
@@ -622,6 +664,7 @@ class HostStagedSolver3D {
   Real cfl_;
   Mode mode_;
   MPI_Comm comm_;
+  Timing* timing_ = nullptr;
   Slab slab_{};
   bool loaded_ = false;
   Real time_ = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <lich/solver3d.hpp>
+#include <lich/mpi_timing.hpp>
 
 #include <climits>
 #include <cstddef>
@@ -12,7 +13,8 @@ enum class BoundaryStatus { ok, invalid_configuration };
 inline BoundaryStatus fill_xy_ghosts(
     solver3d::CellView view, int nx, int ny, int local_nz,
     solver3d::Boundary x_lower, solver3d::Boundary x_upper,
-    solver3d::Boundary y_lower, solver3d::Boundary y_upper) {
+    solver3d::Boundary y_lower, solver3d::Boundary y_upper,
+    Timing* timing = nullptr) {
   const auto valid = [](solver3d::Boundary b) {
     return b == solver3d::Boundary::periodic ||
            b == solver3d::Boundary::outflow ||
@@ -41,6 +43,8 @@ inline BoundaryStatus fill_xy_ghosts(
   const bool ry = y_lower == solver3d::Boundary::reflecting;
   const bool ry_upper = y_upper == solver3d::Boundary::reflecting;
   const int nz = local_nz + 4;
+  {
+  ScopedTiming measured(timing ? &timing->physics : nullptr);
   Kokkos::parallel_for(
       "mpi_boundary_x", Kokkos::RangePolicy<ExecutionSpace>(0, nz * ny),
       KOKKOS_LAMBDA(int flat) {
@@ -52,7 +56,13 @@ inline BoundaryStatus fill_xy_ghosts(
         view(k, j, nx + 1) = rx_upper
             ? solver3d::flip_normal(upper, 0) : upper;
       });
-  Kokkos::fence();
+  }
+  {
+    ScopedTiming measured(timing ? &timing->synchronization : nullptr);
+    Kokkos::fence();
+  }
+  {
+  ScopedTiming measured(timing ? &timing->physics : nullptr);
   Kokkos::parallel_for(
       "mpi_boundary_y", Kokkos::RangePolicy<ExecutionSpace>(0, nz * (nx + 2)),
       KOKKOS_LAMBDA(int flat) {
@@ -64,7 +74,11 @@ inline BoundaryStatus fill_xy_ghosts(
         view(k, ny + 1, i) = ry_upper
             ? solver3d::flip_normal(upper, 1) : upper;
       });
-  Kokkos::fence();
+  }
+  {
+    ScopedTiming measured(timing ? &timing->synchronization : nullptr);
+    Kokkos::fence();
+  }
   return BoundaryStatus::ok;
 }
 
