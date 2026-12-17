@@ -30,6 +30,7 @@ using Mode = lich::solver3d::VelocityReconstruction;
 using Solver = lich::distributed::HostStagedSolver3D;
 using lich::distributed::checkpoint::Metadata;
 using CheckpointStatus = lich::distributed::checkpoint::Status;
+using lich::distributed::checkpoint::TransferObservation;
 
 constexpr int nx = 16, nz = 64;
 constexpr lich::srhd::GammaLaw eos{5.0 / 3.0};
@@ -38,6 +39,14 @@ bool all(bool value, MPI_Comm comm) {
   int input = value ? 1 : 0, output = 0;
   return MPI_Allreduce(&input, &output, 1, MPI_INT, MPI_MIN, comm) ==
              MPI_SUCCESS && output == 1;
+}
+
+bool collective(TransferObservation observed) {
+  return observed.queried &&
+      (observed.actual_mode == H5D_MPIO_CONTIGUOUS_COLLECTIVE ||
+       observed.actual_mode == H5D_MPIO_CHUNK_COLLECTIVE) &&
+      observed.local_no_collective_cause == 0 &&
+      observed.global_no_collective_cause == 0;
 }
 
 Real scaled(Real a, Real b) {
@@ -184,6 +193,8 @@ bool fixture(const std::string& path, int writers, int readers,
   Real checkpoint_time = shock ? Real(0.01) : Real(0.025);
   const Real final_time = shock ? Real(0.02) : Real(0.05);
   int checkpoint_steps = 0;
+  int write_mode_min = 0, write_mode_max = 0;
+  int read_mode_min = 0, read_mode_max = 0;
   bool local_ok = true;
   if (writer != MPI_COMM_NULL) {
     auto solver = make_solver(shock, mode, writer);
@@ -195,9 +206,14 @@ bool fixture(const std::string& path, int writers, int readers,
     local_ok = all(local_ok, writer);
     if (local_ok) {
       checkpoint_steps = solver.accepted_steps();
-      local_ok = lich::distributed::checkpoint::write(
+      TransferObservation observed{};
+      const auto status = lich::distributed::checkpoint::write(
           path, metadata(shock, mode, writers, solver.time(), checkpoint_steps),
-          solver.slab(), solver.cells(), writer) == CheckpointStatus::ok;
+          solver.slab(), solver.cells(), writer, &observed);
+      const int actual = static_cast<int>(observed.actual_mode);
+      MPI_Allreduce(&actual, &write_mode_min, 1, MPI_INT, MPI_MIN, writer);
+      MPI_Allreduce(&actual, &write_mode_max, 1, MPI_INT, MPI_MAX, writer);
+      local_ok = status == CheckpointStatus::ok && collective(observed);
     }
     local_ok = all(local_ok, writer);
     MPI_Comm_free(&writer);
@@ -229,11 +245,17 @@ bool fixture(const std::string& path, int writers, int readers,
     if (local_ok) local_ok = run_to(control, checkpoint_time, control_budget);
     local_ok = all(local_ok, reader);
     std::vector<Conserved> owned;
-    if (local_ok)
-      local_ok = lich::distributed::checkpoint::read(
+    if (local_ok) {
+      TransferObservation observed{};
+      const auto status = lich::distributed::checkpoint::read(
           path, metadata(shock, mode, writers,
                          checkpoint_time, checkpoint_steps),
-          resumed.slab(), owned, reader) == CheckpointStatus::ok;
+          resumed.slab(), owned, reader, &observed);
+      const int actual = static_cast<int>(observed.actual_mode);
+      MPI_Allreduce(&actual, &read_mode_min, 1, MPI_INT, MPI_MIN, reader);
+      MPI_Allreduce(&actual, &read_mode_max, 1, MPI_INT, MPI_MAX, reader);
+      local_ok = status == CheckpointStatus::ok && collective(observed);
+    }
     local_ok = all(local_ok, reader);
     if (local_ok) {
       const auto restored = resumed.restore_conserved(
@@ -298,6 +320,11 @@ bool fixture(const std::string& path, int writers, int readers,
               << " conserved=" << metrics.conserved
               << " primitive=" << metrics.primitive
               << " budget=" << metrics.budget
+              << " actual_write_mode_min=" << write_mode_min
+              << " actual_write_mode_max=" << write_mode_max
+              << " actual_read_mode_min=" << read_mode_min
+              << " actual_read_mode_max=" << read_mode_max
+              << " collective_mode=PASS"
               << " rejected_restore=" << (rejected_restore ? "PASS" : "FAIL")
               << " result=PASS\n";
   return true;

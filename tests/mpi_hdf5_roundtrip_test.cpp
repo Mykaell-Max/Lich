@@ -17,6 +17,7 @@ namespace {
 
 using lich::distributed::checkpoint::Metadata;
 using lich::distributed::checkpoint::Status;
+using lich::distributed::checkpoint::TransferObservation;
 using lich::srhd::Conserved;
 constexpr int nx = 7, ny = 5, nz = 65;
 
@@ -31,6 +32,14 @@ bool same(Conserved a, Conserved b) {
              std::bit_cast<std::uint64_t>(b.Sz) &&
          std::bit_cast<std::uint64_t>(a.tau) ==
              std::bit_cast<std::uint64_t>(b.tau);
+}
+
+bool collective(TransferObservation observed) {
+  return observed.queried &&
+      (observed.actual_mode == H5D_MPIO_CONTIGUOUS_COLLECTIVE ||
+       observed.actual_mode == H5D_MPIO_CHUNK_COLLECTIVE) &&
+      observed.local_no_collective_cause == 0 &&
+      observed.global_no_collective_cause == 0;
 }
 
 std::vector<Conserved> initial(lich::distributed::Slab slab) {
@@ -101,18 +110,30 @@ int main(int argc, char* argv[]) {
   const auto partition = lich::distributed::partition_z(nz, rank, ranks, false);
   bool ready = partition.ok && !path.empty();
   ready = lich::distributed::checkpoint::detail::all(ready, MPI_COMM_WORLD);
-  bool roundtrip = false, mismatch = false, missing = false;
+  bool roundtrip = false, mismatch = false, missing = false, mode_ok = false;
+  std::array<int, 2> mode_min{}, mode_max{};
   if (ready) {
     const auto slab = partition.slab;
     const auto expected = initial(slab);
     const auto meta = metadata(ranks);
+    TransferObservation write_mode{}, read_mode{};
     const auto wrote = lich::distributed::checkpoint::write(
-        path, meta, slab, expected, MPI_COMM_WORLD);
+        path, meta, slab, expected, MPI_COMM_WORLD, &write_mode);
     std::vector<Conserved> actual;
     const auto read = wrote == Status::ok
         ? lich::distributed::checkpoint::read(
-              path, meta, slab, actual, MPI_COMM_WORLD)
+              path, meta, slab, actual, MPI_COMM_WORLD, &read_mode)
         : Status::io_error;
+    mode_ok = collective(write_mode) && collective(read_mode);
+    mode_ok = lich::distributed::checkpoint::detail::all(
+        mode_ok, MPI_COMM_WORLD);
+    const std::array<int, 2> local_modes{
+        static_cast<int>(write_mode.actual_mode),
+        static_cast<int>(read_mode.actual_mode)};
+    MPI_Allreduce(local_modes.data(), mode_min.data(), 2, MPI_INT,
+                  MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(local_modes.data(), mode_max.data(), 2, MPI_INT,
+                  MPI_MAX, MPI_COMM_WORLD);
     roundtrip = wrote == Status::ok && read == Status::ok &&
                 actual.size() == expected.size();
     if (roundtrip)
@@ -156,7 +177,7 @@ int main(int argc, char* argv[]) {
   std::array<int, 3> global{};
   MPI_Allreduce(local.data(), global.data(), 3, MPI_INT, MPI_MIN,
                 MPI_COMM_WORLD);
-  const bool ok = global[0] && global[1] && global[2];
+  const bool ok = global[0] && global[1] && global[2] && mode_ok;
   if (rank == 0) {
     unsigned major = 0, minor = 0, release = 0;
     H5get_libversion(&major, &minor, &release);
@@ -168,6 +189,11 @@ int main(int argc, char* argv[]) {
               << " bitwise=" << (global[0] ? "PASS" : "FAIL")
               << " mismatched_metadata=" << (global[1] ? "PASS" : "FAIL")
               << " missing_metadata=" << (global[2] ? "PASS" : "FAIL")
+              << " actual_write_mode_min=" << mode_min[0]
+              << " actual_write_mode_max=" << mode_max[0]
+              << " actual_read_mode_min=" << mode_min[1]
+              << " actual_read_mode_max=" << mode_max[1]
+              << " collective_mode=" << (mode_ok ? "PASS" : "FAIL")
               << " result=" << (ok ? "PASS" : "FAIL") << '\n';
   }
   Kokkos::finalize();
