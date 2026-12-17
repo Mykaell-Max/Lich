@@ -1,3 +1,4 @@
+#include <lich/cases1d.hpp>
 #include <lich/mpi_solver3d.hpp>
 
 #include <mpi.h>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <vector>
 
 namespace {
@@ -63,6 +65,157 @@ struct Check {
   Real field_error = 0, budget_error = 0, dt_error = 0;
   int steps = 0;
 };
+
+struct NonuniformCheck {
+  bool ok = true;
+  Real conserved_error = 0, primitive_error = 0;
+  Real budget_error = 0, drift_error = 0, rate_error = 0, dt_error = 0;
+  Real exact_density_l1 = 0;
+  int steps = 0;
+};
+
+std::vector<Primitive> nonuniform_initial(bool shock, int cells_y) {
+  std::vector<Primitive> initial(static_cast<std::size_t>(nz) * cells_y * nx);
+  const Real pi = std::numbers::pi_v<Real>;
+  const Real sx = std::sin(pi / nx) / (pi / nx);
+  const Real sy = std::sin(pi / cells_y) / (pi / cells_y);
+  const Real sz = std::sin(pi / nz) / (pi / nz);
+  const auto blast = shock ? lich::cases1d::blast(1, nz) :
+                             std::vector<Primitive>{};
+  for (int k = 0; k < nz; ++k)
+    for (int j = 0; j < cells_y; ++j)
+      for (int i = 0; i < nx; ++i) {
+        const std::size_t index =
+            (static_cast<std::size_t>(k) * cells_y + j) * nx + i;
+        const Real x = (i + Real(0.5)) / nx;
+        const Real y = (j + Real(0.5)) / cells_y;
+        const Real z = (k + Real(0.5)) / nz;
+        initial[index] = shock ? blast[k] :
+            Primitive{1 + Real(0.1) * sx * sy * sz *
+                          std::sin(2 * pi * (x + y + z)),
+                      0.2, 0.15, 0.1, 1};
+      }
+  return initial;
+}
+
+NonuniformCheck nonuniform_fixture(bool shock, Mode mode, MPI_Comm comm) {
+  const int cells_y = shock ? ny : nx;
+  const Real final_time = shock ? Real(0.02) : Real(0.05);
+  const Real field_limit = shock ? Real(1e-7) : Real(1e-10);
+  auto boundaries = periodic;
+  if (shock) boundaries[4] = boundaries[5] = Boundary::outflow;
+  lich::distributed::HostStagedSolver3D solver(
+      nx, cells_y, nz, 0, 1, 0, 1, 0, 1, eos, boundaries, 0.4, mode, comm);
+  lich::solver3d::Solver reference(nx, cells_y, nz, 0, 1, 0, 1, 0, 1,
+                                   eos, boundaries, 0.4, mode);
+  const auto initial = nonuniform_initial(shock, cells_y);
+  const auto slab = solver.slab();
+  const auto first = initial.begin() +
+      static_cast<std::size_t>(slab.begin) * cells_y * nx;
+  const std::vector<Primitive> local_initial(
+      first, first + static_cast<std::size_t>(slab.count) * cells_y * nx);
+  const auto loaded = solver.load(local_initial);
+  const auto reference_loaded = reference.load(initial);
+  NonuniformCheck check{};
+  check.ok = loaded.status == lich::distributed::ControlStatus::ok &&
+             loaded.rank < 0 &&
+             reference_loaded.status == lich::solver3d::Status::ok;
+  int ready = 0;
+  const int local_ready = check.ok;
+  MPI_Allreduce(&local_ready, &ready, 1, MPI_INT, MPI_MIN, comm);
+  if (!ready) return {false};
+
+  lich::solver3d::Progress progress{};
+  Conserved initial_totals{}, final_totals{};
+  for (int attempt = 0; attempt < 100 && solver.time() < final_time; ++attempt) {
+    const auto step = solver.advance(final_time);
+    const auto reference_step = reference.advance(final_time - progress.time);
+    if (attempt == 0) initial_totals = step.before;
+    const bool accepted = step.accepted &&
+        step.control == lich::distributed::ControlStatus::ok &&
+        reference_step.failure.status == lich::solver3d::Status::ok;
+    if (!accepted && slab.rank == 0)
+      std::cerr << "M6 distributed_nonuniform case="
+                << (shock ? "blast1" : "smooth")
+                << " attempt=" << attempt
+                << " mpi_rank=" << step.failing_rank
+                << " stage=" << step.failure.stage
+                << " status=" << static_cast<int>(step.failure.status)
+                << " control=" << static_cast<int>(step.control)
+                << " reference_status="
+                << static_cast<int>(reference_step.failure.status) << '\n';
+    check.ok &= accepted;
+    if (accepted) check.ok &= progress.accept(reference_step, final_time);
+    check.rate_error = std::max(check.rate_error,
+                                 scaled(step.max_rate, reference_step.max_rate));
+    check.dt_error = std::max(check.dt_error,
+                               scaled(step.dt, reference_step.dt));
+    const Conserved change{step.after.D - step.before.D,
+                           step.after.Sx - step.before.Sx,
+                           step.after.Sy - step.before.Sy,
+                           step.after.Sz - step.before.Sz,
+                           step.after.tau - step.before.tau};
+    check.budget_error = std::max(check.budget_error,
+                                   difference(change, step.boundary_change));
+    final_totals = step.after;
+    int all_ok = 0;
+    const int local_ok = check.ok;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!all_ok) return {false};
+  }
+
+  check.steps = solver.accepted_steps();
+  int min_steps = 0, max_steps = 0;
+  MPI_Allreduce(&check.steps, &min_steps, 1, MPI_INT, MPI_MIN, comm);
+  MPI_Allreduce(&check.steps, &max_steps, 1, MPI_INT, MPI_MAX, comm);
+  check.ok &= check.steps > 0 && min_steps == max_steps &&
+              check.steps == progress.accepted_steps &&
+              solver.time() == final_time && progress.time == final_time;
+  if (!shock) check.drift_error = difference(initial_totals, final_totals);
+  const auto local = solver.cells();
+  const auto global = reference.cells();
+  check.ok &= local.size() == static_cast<std::size_t>(slab.count) * cells_y * nx &&
+              global.size() == initial.size();
+  if (!check.ok) return {false};
+  const Real pi = std::numbers::pi_v<Real>;
+  const Real sx = std::sin(pi / nx) / (pi / nx);
+  const Real sy = std::sin(pi / cells_y) / (pi / cells_y);
+  const Real sz = std::sin(pi / nz) / (pi / nz);
+  for (int k = 0; k < slab.count; ++k)
+    for (int j = 0; j < cells_y; ++j)
+      for (int i = 0; i < nx; ++i) {
+        const std::size_t local_idx =
+            (static_cast<std::size_t>(k) * cells_y + j) * nx + i;
+        const std::size_t global_idx =
+            (static_cast<std::size_t>(slab.begin + k) * cells_y + j) * nx + i;
+        check.conserved_error = std::max(check.conserved_error,
+                                          difference(local[local_idx], global[global_idx]));
+        const auto a = lich::srhd::recover(local[local_idx], eos);
+        const auto b = lich::srhd::recover(global[global_idx], eos);
+        const bool admissible = a.status == lich::srhd::Status::ok &&
+                                b.status == lich::srhd::Status::ok;
+        check.ok &= admissible;
+        if (!admissible) continue;
+        check.primitive_error = std::max(check.primitive_error,
+                                          difference(a.value, b.value));
+        if (!shock) {
+          const Real x = (i + Real(0.5)) / nx;
+          const Real y = (j + Real(0.5)) / cells_y;
+          const Real z = (slab.begin + k + Real(0.5)) / nz;
+          const Real exact_rho = 1 + Real(0.1) * sx * sy * sz *
+              std::sin(2 * pi * (x + y + z - Real(0.45) * final_time));
+          check.exact_density_l1 +=
+              std::abs(a.value.rho - exact_rho) /
+              (static_cast<Real>(nx) * cells_y * nz);
+        }
+      }
+  check.ok &= check.conserved_error <= field_limit &&
+              check.primitive_error <= field_limit &&
+              check.budget_error <= 1e-10 &&
+              check.rate_error <= 1e-12 && check.dt_error <= 1e-12 &&
+              (shock || check.drift_error <= 1e-10);
+  return check;
+}
 
 lich::distributed::HostStagedSolver3D make_solver(Mode mode, MPI_Comm comm) {
   return {nx, ny, nz, 0, 1, 0, 1, 0, 1, eos, periodic, 0.4, mode, comm};
@@ -216,6 +369,12 @@ int main(int argc, char* argv[]) {
   const bool rollback1 = rejection_fixture(1, rank, ranks, MPI_COMM_WORLD);
   const bool rollback2 = rejection_fixture(2, rank, ranks, MPI_COMM_WORLD);
   const bool config = config_fixture(rank, ranks, MPI_COMM_WORLD);
+  const auto smooth_primitive =
+      nonuniform_fixture(false, Mode::primitive_velocity, MPI_COMM_WORLD);
+  const auto smooth_four =
+      nonuniform_fixture(false, Mode::spatial_four_velocity, MPI_COMM_WORLD);
+  const auto blast =
+      nonuniform_fixture(true, Mode::primitive_velocity, MPI_COMM_WORLD);
   const std::array<int, 5> local_ok{primitive.ok, four.ok,
                                      rollback1, rollback2, config};
   std::array<int, 5> all_ok{};
@@ -239,8 +398,43 @@ int main(int argc, char* argv[]) {
               << " result=" << (all_ok[0] && all_ok[1] &&
                                  all_ok[2] && all_ok[3] && all_ok[4]
                                      ? "PASS" : "FAIL") << '\n';
+  const std::array<NonuniformCheck, 3> cases{smooth_primitive, smooth_four,
+                                             blast};
+  bool nonuniform_ok = true;
+  for (int case_index = 0; case_index < 3; ++case_index) {
+    const auto& result = cases[case_index];
+    const int local_pass = result.ok;
+    int all_pass = 0;
+    MPI_Allreduce(&local_pass, &all_pass, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    const std::array<Real, 7> local_metrics{
+        result.conserved_error, result.primitive_error,
+        result.budget_error, result.drift_error, result.rate_error,
+        result.dt_error, result.exact_density_l1};
+    std::array<Real, 7> max_metrics{};
+    MPI_Allreduce(local_metrics.data(), max_metrics.data(), 6, MPI_DOUBLE,
+                  MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(local_metrics.data() + 6, max_metrics.data() + 6, 1,
+                  MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    nonuniform_ok &= all_pass;
+    if (rank == 0)
+      std::cout << "M6 V07 distributed_nonuniform ranks=" << ranks
+                << " case=" << (case_index == 2 ? "blast1" : "smooth")
+                << " reconstruction=" <<
+                    (case_index == 1 ? "spatial_four_velocity" :
+                                       "primitive_velocity")
+                << " steps=" << result.steps
+                << " conserved=" << max_metrics[0]
+                << " primitive=" << max_metrics[1]
+                << " budget=" << max_metrics[2]
+                << " drift=" << max_metrics[3]
+                << " rate=" << max_metrics[4]
+                << " dt=" << max_metrics[5]
+                << " exact_rho_l1=" << max_metrics[6]
+                << " result=" << (all_pass ? "PASS" : "FAIL") << '\n';
+  }
   Kokkos::finalize();
   MPI_Finalize();
-  return all_ok[0] && all_ok[1] && all_ok[2] && all_ok[3] && all_ok[4]
+  return all_ok[0] && all_ok[1] && all_ok[2] && all_ok[3] && all_ok[4] &&
+         nonuniform_ok
       ? 0 : 1;
 }
