@@ -151,6 +151,11 @@ int main(int argc, char* argv[]) {
     ok = initialized[trial] >= 0 && warmed[trial] >= 0 &&
          elapsed[trial] > 0 && budgets[trial] <= 1e-10;
     if (!all(ok)) break;
+    if (rank == 0)
+      std::cout << "progress=" << trial + 1 << '/' << trials
+                << " kind=" << (strong ? "strong" : "weak")
+                << " ranks=" << ranks
+                << " solver_max_s=" << elapsed[trial] << std::endl;
   }
 
   double local_peak_kib = -1;
