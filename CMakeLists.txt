@@ -57,6 +57,9 @@ if(LICH_BUILD_TESTS)
     target_link_libraries(lich_mpi_kokkos_halo_z_test PRIVATE lich_core MPI::MPI_CXX)
     add_executable(lich_mpi_xy_boundary_test tests/mpi_xy_boundary_test.cpp)
     target_link_libraries(lich_mpi_xy_boundary_test PRIVATE lich_core MPI::MPI_CXX)
+    add_executable(lich_mpi_solver3d_test tests/mpi_solver3d_test.cpp)
+    target_link_libraries(lich_mpi_solver3d_test PRIVATE lich_core MPI::MPI_CXX)
+    target_compile_definitions(lich_mpi_solver3d_test PRIVATE LICH_TEST_MPI_STAGE_FAULTS=1)
     foreach(rank_count 1 2 4)
       add_test(NAME lich_mpi_halo_z_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
@@ -73,6 +76,10 @@ if(LICH_BUILD_TESTS)
       add_test(NAME lich_mpi_xy_boundary_${rank_count}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
                 $<TARGET_FILE:lich_mpi_xy_boundary_test>)
+      add_test(NAME lich_mpi_solver3d_${rank_count}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count}
+                $<TARGET_FILE:lich_mpi_solver3d_test>)
+      set_tests_properties(lich_mpi_solver3d_${rank_count} PROPERTIES TIMEOUT 180)
     endforeach()
   endif()
 endif()
