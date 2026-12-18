@@ -42,6 +42,56 @@ struct Output {
   Real residual;
 };
 
+// Diagnostic replay of the M2 pressure bisection on the selected execution
+// space. It calls the production residual but does not modify recovery.
+struct BracketTrace {
+  Real low, high, scale, root;
+  int iterations, reason;  // 0=stagnation, 1=invalid bracket, 2=max, 3=residual
+};
+
+KOKKOS_INLINE_FUNCTION
+BracketTrace trace_bracket(gh::Densitized weighted, const gh::Geometry& g,
+                           sh::GammaLaw eos) {
+  const Real D = weighted.D/g.sqrt_gamma;
+  const Real E = D+weighted.tau/g.sqrt_gamma;
+  Real momentum[3]{}, raised[3]{};
+  for (int i = 0; i < 3; ++i)
+    momentum[i] = weighted.S[i]/g.sqrt_gamma;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      raised[i] += g.inverse[i][j]*momentum[j];
+  Real momentum2 = 0.0;
+  for (int i = 0; i < 3; ++i) momentum2 += momentum[i]*raised[i];
+  const Real magnitude = Kokkos::sqrt(momentum2);
+  Real scale = E;
+  if (D > scale) scale = D;
+  if (magnitude > scale) scale = magnitude;
+  const Real d = D/scale, e = E/scale, s = magnitude/scale;
+  const Real a = (eos.gamma-1.0)/eos.gamma;
+  Real low = 0.0, high = 1.0;
+  const Real f_low = sh::pressure_residual(low,d,e,s,0.0,0.0,a);
+  const Real f_high = sh::pressure_residual(high,d,e,s,0.0,0.0,a);
+  if (!Kokkos::isfinite(f_low) || !Kokkos::isfinite(f_high) ||
+      !(f_low < 0.0 && f_high > 0.0))
+    return {low,high,scale,0.0,0,1};
+  Real x = 0.0, f = 0.0;
+  int iteration = 0;
+  for (; iteration < 120; ++iteration) {
+    x = low + 0.5*(high-low);
+    if (x == low || x == high) break;
+    f = sh::pressure_residual(x,d,e,s,0.0,0.0,a);
+    if (!Kokkos::isfinite(f))
+      return {low,high,scale,x*scale,iteration+1,3};
+    if (f < 0.0) low = x;
+    else high = x;
+  }
+  if (iteration == 120) return {low,high,scale,x*scale,iteration,2};
+  f = sh::pressure_residual(x,d,e,s,0.0,0.0,a);
+  if (!Kokkos::isfinite(f) || Kokkos::fabs(f) > 1e-12*(e+x))
+    return {low,high,scale,x*scale,iteration,3};
+  return {low,high,scale,x*scale,iteration,0};
+}
+
 gh::MetricPoint flat() {
   gh::MetricPoint m{};
   m.alpha = 1.0;
@@ -378,6 +428,132 @@ std::vector<Output> evaluate(const std::vector<Input>& inputs) {
   return outputs;
 }
 
+struct DiagnosticInput {
+  gh::MetricPoint metric;
+  gh::Densitized conserved;
+  sh::GammaLaw eos;
+};
+
+void stress_diagnostics(const std::vector<Input>& inputs,
+                        const std::vector<Output>& outputs) {
+  constexpr int first = 258, count = 4;
+  Kokkos::View<DiagnosticInput*, lich::MemorySpace> device_in(
+      "grhd_diagnostic_inputs", count);
+  Kokkos::View<BracketTrace*, lich::MemorySpace> device_trace(
+      "grhd_diagnostic_brackets", count);
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  for (int i = 0; i < count; ++i)
+    host_in(i) = DiagnosticInput{inputs[first+i].metric,
+                                  outputs[first+i].conserved,
+                                  inputs[first+i].eos};
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::parallel_for("grhd_bracket_trace",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,count),
+      KOKKOS_LAMBDA(const int i) {
+        const auto in = device_in(i);
+        const auto geometry = gh::prepare(in.metric);
+        device_trace(i) = geometry.status == gh::Status::ok
+            ? trace_bracket(in.conserved,geometry.value,in.eos)
+            : BracketTrace{0.0,0.0,0.0,0.0,0,4};
+      });
+  const auto traces = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_trace);
+  std::cout << std::setprecision(17);
+  for (int i = 0; i < count; ++i) {
+    const int id = first+i;
+    const auto& in = inputs[id];
+    const auto& out = outputs[id];
+    const auto g = gh::prepare(in.metric);
+    require(g.status == gh::Status::ok, "stress diagnostic geometry");
+    const auto& trace = traces(i);
+    const auto reencoded = gh::to_conserved(out.recovered,g.value,in.eos);
+    require(reencoded.status == gh::Status::ok,
+            "stress diagnostic re-encoding");
+    double reencode_error = std::max(
+        scaled(reencoded.value.D,out.conserved.D),
+        scaled(reencoded.value.tau,out.conserved.tau));
+    double primitive_error = std::max(
+        scaled(in.primitive.rho,out.recovered.rho),
+        scaled(in.primitive.p,out.recovered.p));
+    for (int j = 0; j < 3; ++j) {
+      reencode_error = std::max(reencode_error,
+          scaled(reencoded.value.S[j],out.conserved.S[j]));
+      primitive_error = std::max(primitive_error,
+          scaled(in.primitive.v[j],out.recovered.v[j]));
+    }
+    const Real W_in = 1.0/std::sqrt(1.0-gh::velocity_squared(
+        in.primitive,g.value));
+    const Real W_out = 1.0/std::sqrt(1.0-gh::velocity_squared(
+        out.recovered,g.value));
+    const Real h_in = 1.0 + in.eos.gamma*in.primitive.p/
+        ((in.eos.gamma-1.0)*in.primitive.rho);
+    const Real h_out = 1.0 + in.eos.gamma*out.recovered.p/
+        ((in.eos.gamma-1.0)*out.recovered.rho);
+    const Real D = out.conserved.D/g.value.sqrt_gamma;
+    const Real tau = out.conserved.tau/g.value.sqrt_gamma;
+    const Real E = (out.conserved.D+out.conserved.tau)/g.value.sqrt_gamma;
+    const Real epsilon_naive = (E+out.recovered.p)/(D*W_out) - 1.0 -
+                               out.recovered.p/out.recovered.rho;
+    const Real p_eos_naive = (in.eos.gamma-1.0)*out.recovered.rho*
+                             epsilon_naive;
+    const Real v2 = gh::velocity_squared(out.recovered,g.value);
+    const Real W2minus1 = W_out*W_out*v2;
+    const Real Wminus1 = W2minus1/(W_out+1.0);
+    const Real epsilon_stable =
+        (tau-D*Wminus1-out.recovered.p*W2minus1)/(D*W_out);
+    const Real p_eos_stable = (in.eos.gamma-1.0)*out.recovered.rho*
+                              epsilon_stable;
+    const Real eos_naive_relative = Kokkos::fabs(
+        out.recovered.p-p_eos_naive)/
+        std::max({out.recovered.p,p_eos_naive,1e-300});
+    const Real eos_stable_relative = Kokkos::fabs(
+        out.recovered.p-p_eos_stable)/
+        std::max({out.recovered.p,p_eos_stable,1e-300});
+    std::cout << "stress_case id=" << id
+              << " backend=" << lich::ExecutionSpace::name()
+              << " Gamma=" << in.eos.gamma
+              << " rho0=" << in.primitive.rho
+              << " p0=" << in.primitive.p
+              << " rho1=" << out.recovered.rho
+              << " p1=" << out.recovered.p
+              << " alpha=" << in.metric.alpha
+              << " sqrtgamma=" << g.value.sqrt_gamma
+              << " W0=" << W_in << " W1=" << W_out
+              << " h0=" << h_in << " h1=" << h_out;
+    for (int j = 0; j < 3; ++j)
+      std::cout << " v0" << j << '=' << in.primitive.v[j]
+                << " v1" << j << '=' << out.recovered.v[j]
+                << " beta" << j << '=' << in.metric.beta[j]
+                << " UbarS" << j << '=' << out.conserved.S[j]
+                << " US" << j << '=' << out.conserved.S[j]/g.value.sqrt_gamma;
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k)
+        std::cout << " g" << j << k << '=' << in.metric.gamma[j][k]
+                  << " inv" << j << k << '=' << g.value.inverse[j][k];
+    std::cout << " UbarD=" << out.conserved.D
+              << " UbarTau=" << out.conserved.tau
+              << " UD=" << out.conserved.D/g.value.sqrt_gamma
+              << " UTau=" << out.conserved.tau/g.value.sqrt_gamma
+              << " primitive_scaled=" << primitive_error
+              << " reencoded_scaled=" << reencode_error
+              << " eos_naive_relative=" << eos_naive_relative
+              << " eos_stable_relative=" << eos_stable_relative
+              << " eos_naive_scaled=" << scaled(out.recovered.p,p_eos_naive)
+              << " eos_stable_scaled=" << scaled(out.recovered.p,p_eos_stable)
+              << " iterations=" << out.iterations
+              << " pressure_status=" << out.pressure_status
+              << " root_residual=" << out.residual
+              << " bracket_low=" << trace.low*trace.scale
+              << " bracket_high=" << trace.high*trace.scale
+              << " bracket_scale=" << trace.scale
+              << " bracket_root=" << trace.root
+              << " bracket_iterations=" << trace.iterations
+              << " bracket_reason=" << trace.reason
+              << " bracket_pressure_delta=" << trace.root-out.recovered.p
+              << '\n';
+  }
+}
+
 void device_invalid_tests() {
   Kokkos::View<int*, lich::MemorySpace> codes("grhd_invalid_codes", 12);
   const double invalid_value = std::numeric_limits<double>::quiet_NaN();
@@ -534,14 +710,20 @@ int main(int argc, char** argv) {
   try {
     const bool want_dump = argc > 1 && std::string(argv[1]) == "--dump";
     const bool want_jacobian = argc > 1 && std::string(argv[1]) == "--jacobian";
-    require(argc == 1 || ((want_dump || want_jacobian) && argc == 2),
-            "usage: lich_grhd_test [--dump|--jacobian]");
+    const bool want_stress = argc > 1 &&
+        std::string(argv[1]) == "--stress-diagnostics";
+    require(argc == 1 || ((want_dump || want_jacobian || want_stress) && argc == 2),
+            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics]");
     if (want_jacobian) {
       print_jacobians();
       return 0;
     }
     const auto inputs = fixtures();
     const auto outputs = evaluate(inputs);
+    if (want_stress) {
+      stress_diagnostics(inputs,outputs);
+      return 0;
+    }
     device_invalid_tests();
     ReferenceErrors reference_errors{};
     double max_recovery = 0.0, max_stress_recovery = 0.0;
@@ -590,6 +772,13 @@ int main(int argc, char** argv) {
       } else {
         max_stress_eos_residual = std::max(max_stress_eos_residual,eos_residual);
         max_stress_eos_scaled = std::max(max_stress_eos_scaled,eos_scaled);
+        std::cout << "M7 Stage A stress_eos fixture=" << i
+                  << std::setprecision(17)
+                  << " p_input=" << p.p
+                  << " p_recovered=" << out.recovered.p
+                  << " p_from_conserved=" << eos_pressure
+                  << " relative=" << eos_residual
+                  << " scaled=" << eos_scaled << '\n';
       }
       double recovery_error = std::max(scaled(p.rho,out.recovered.rho),
                                        scaled(p.p,out.recovered.p));
@@ -734,6 +923,8 @@ int main(int argc, char** argv) {
             std::abs(longitudinal.value.plus -
                 (0.8*inertial.value.plus-0.2)/1.5) <= 1e-12,
             "coordinate transformed characteristic speeds");
+    require(max_stress_eos_residual <= 1e-10,
+            "frozen pressure-relative EOS residual for stress fixtures");
     if (want_dump) dump(inputs, outputs);
     std::cout << "M7 Stage A backend=" << lich::ExecutionSpace::name()
               << " fixtures=" << inputs.size() << std::setprecision(17)
