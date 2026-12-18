@@ -548,6 +548,7 @@ int main(int argc, char** argv) {
     double max_reencoded = 0.0, max_stress_reencoded = 0.0;
     double max_pressure_relative = 0.0;
     double max_eos_residual = 0.0, max_stress_eos_residual = 0.0;
+    double max_eos_scaled = 0.0, max_stress_eos_scaled = 0.0;
     double max_root_residual = 0.0;
     int max_iterations = 0;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -576,13 +577,20 @@ int main(int argc, char** argv) {
                                    out.recovered.rho*epsilon;
       const double eos_residual = std::abs(out.recovered.p-eos_pressure)/
           std::max({out.recovered.p,eos_pressure,1e-300});
-      require(std::isfinite(eos_residual), "finite recovered EOS residual");
+      const double eos_scaled = scaled(out.recovered.p,eos_pressure);
+      require(std::isfinite(eos_residual) && std::isfinite(eos_scaled),
+              "finite recovered EOS residual");
+      require(eos_scaled <= 1e-10,
+              "frozen scaled EOS residual for all fixtures");
       if (i < 258) {
         require(eos_residual <= 1e-10,
                 "ordinary EOS residual from conserved energy");
         max_eos_residual = std::max(max_eos_residual,eos_residual);
-      } else
+        max_eos_scaled = std::max(max_eos_scaled,eos_scaled);
+      } else {
         max_stress_eos_residual = std::max(max_stress_eos_residual,eos_residual);
+        max_stress_eos_scaled = std::max(max_stress_eos_scaled,eos_scaled);
+      }
       double recovery_error = std::max(scaled(p.rho,out.recovered.rho),
                                        scaled(p.p,out.recovered.p));
       for (int axis = 0; axis < 3; ++axis)
@@ -743,6 +751,8 @@ int main(int argc, char** argv) {
               << " pressure_relative=" << max_pressure_relative
               << " eos_residual=" << max_eos_residual
               << " stress_eos_residual=" << max_stress_eos_residual
+              << " eos_scaled=" << max_eos_scaled
+              << " stress_eos_scaled=" << max_stress_eos_scaled
               << " root_residual=" << max_root_residual
               << " max_iterations=" << max_iterations << " result=PASS\n";
     return 0;
