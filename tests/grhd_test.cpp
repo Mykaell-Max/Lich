@@ -518,8 +518,8 @@ void print_jacobians() {
         }
       }
       std::cout << "jacobian " << fixture << ' ' << refinement << ' '
-                << axes[fixture] << ' ' << waves.minus << ' '
-                << waves.contact << ' ' << waves.plus;
+                << axes[fixture] << ' ' << waves.value.minus << ' '
+                << waves.value.contact << ' ' << waves.value.plus;
       for (const auto& row : matrix)
         for (double x : row) std::cout << ' ' << x;
       std::cout << '\n';
