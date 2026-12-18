@@ -1,11 +1,13 @@
 #pragma once
 
 #include <lich/grhd.hpp>
+#include "grhd_double_double.hpp"
 
 // Diagnostic-only algorithms. No production solver includes this file.
 namespace lich::diagnostic {
 
-enum class Method : int { balance = 0, explicit_fma = 1, compensated = 2 };
+enum class Method : int { balance = 0, explicit_fma = 1, compensated = 2,
+                          dd_qc = 3, dd_dw2 = 4 };
 
 struct Candidate {
   grhd::Status status;
@@ -17,6 +19,7 @@ struct Candidate {
 struct BalanceInput {
   Real D, tau, momentum_squared, gamma;
   Real D_low{}, tau_low{}, momentum_squared_low{};
+  dd::Input extended{};
 };
 
 // Error-free transformations under IEEE binary64, round-to-nearest, no
@@ -75,6 +78,11 @@ BalanceInput compensated_input(grhd::Densitized weighted,
 
 KOKKOS_INLINE_FUNCTION
 Real pressure_balance(Real p, BalanceInput u, Method method) {
+  if (method == Method::dd_qc || method == Method::dd_dw2) {
+    const dd::Word residual = dd::pressure_balance(
+        p,u.extended,method == Method::dd_dw2);
+    return residual.hi+residual.lo;
+  }
   if (method == Method::compensated) {
     const HighLow D{u.D,u.D_low}, tau{u.tau,u.tau_low};
     const HighLow q = add(add(D,tau),{p,0.0});
@@ -140,9 +148,11 @@ Candidate recover_candidate(grhd::Densitized weighted,
   if (!(D > 0.0 && s2 >= 0.0 && E > 0.0 &&
         E*E > D*D+s2) || !Kokkos::isfinite(s2) ||
         !Kokkos::isfinite(E)) return failed;
-  const BalanceInput u = method == Method::compensated
+  BalanceInput u = method == Method::compensated
       ? compensated_input(weighted,g,eos)
       : BalanceInput{D,tau,s2,eos.gamma};
+  if (method == Method::dd_qc || method == Method::dd_dw2)
+    u.extended = dd::prepare(weighted,g,eos,method == Method::dd_dw2);
   Real low = 0.0, high = E > 1.0 ? E : 1.0;
   const Real f_low = pressure_balance(low,u,method);
   Real f_high = pressure_balance(high,u,method);

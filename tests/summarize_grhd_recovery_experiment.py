@@ -63,7 +63,23 @@ def probe_report(backend, study, path):
     probes = records(path,"candidate_probe")
     if len(probes) != 262*5:
         raise ValueError(f"expected 1310 probe rows in {path}, got {len(probes)}")
-    methods = ("balance","fma","compensated")
+    traces = records(path,"candidate_dd_trace")
+    if len(traces) != 10:
+        raise ValueError(f"expected ten fixture-260 DD traces in {path}")
+    with localcontext() as context:
+        context.prec = 120
+        for trace in traces:
+            source = probes[260*5+int(trace["neighbor"])]
+            reference = reference_balance(study[260],exact(source["p"]))
+            errors = {}
+            for key in ("D","tau","s2","q","v2","W","kinetic",
+                        "thermal","residual"):
+                value = exact(trace[key+"hi"]) + exact(trace[key+"lo"])
+                errors[key] = abs(value-reference[key])/exact(source["p"])
+            print(f"M7 dd_trace backend={backend} id=260 "
+                  f"neighbor={trace['neighbor']} method={trace['method']} "
+                  f"errors_over_p={errors}")
+    methods = ("balance","fma","compensated","dd_qc","dd_dw2")
     mismatches = {method: 0 for method in methods}
     unresolved = {method: 0 for method in methods}
     worst = {method: (Decimal(0),-1,-1) for method in methods}
@@ -94,6 +110,7 @@ def probe_report(backend, study, path):
                   f"p={row['p']} hp_residual={hp_residual:.14E} "
                   f"balance={row['balance']} fma={row['fma']} "
                   f"compensated={row['compensated']} "
+                  f"dd_qc={row['dd_qc']} dd_dw2={row['dd_dw2']} "
                   f"hp_s2={reference['s2']:.17E} fp_s2={row['s2']} "
                   f"fp_s2_fma={row['s2_fma']} "
                   f"hp_q={reference['q']:.17E} fp_q={row['q']} "
@@ -110,11 +127,11 @@ def probe_report(backend, study, path):
 
 def bench_report(backend, path):
     rows = records(path,"candidate_bench")
-    if len(rows) != 24:
-        raise ValueError(f"expected 24 benchmark trials in {path}, got {len(rows)}")
+    if len(rows) != 36:
+        raise ValueError(f"expected 36 benchmark trials in {path}, got {len(rows)}")
     medians = {}
     for group in ("moderate","stress"):
-        for method in ("production","balance","fma","compensated"):
+        for method in ("production","balance","fma","compensated","dd_qc","dd_dw2"):
             selected = [r for r in rows if r["group"] == group and
                         r["method"] == method]
             if sorted(int(r["trial"]) for r in selected) != [0,1,2]:

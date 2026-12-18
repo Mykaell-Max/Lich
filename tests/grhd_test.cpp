@@ -432,7 +432,7 @@ std::vector<Output> evaluate(const std::vector<Input>& inputs) {
 }
 
 struct CandidateSet {
-  lich::diagnostic::Candidate balance, fma, compensated;
+  lich::diagnostic::Candidate balance, fma, compensated, dd_qc, dd_dw2;
 };
 
 void candidate_study(const std::vector<Input>& inputs,
@@ -463,6 +463,10 @@ void candidate_study(const std::vector<Input>& inputs,
                                    Method::explicit_fma);
       row.compensated = recover_candidate(device_u(i),g.value,device_in(i).eos,
                                            Method::compensated);
+      row.dd_qc = recover_candidate(device_u(i),g.value,device_in(i).eos,
+                                     Method::dd_qc);
+      row.dd_dw2 = recover_candidate(device_u(i),g.value,device_in(i).eos,
+                                      Method::dd_dw2);
     }
     device_results(i) = row;
   });
@@ -495,11 +499,15 @@ void candidate_study(const std::vector<Input>& inputs,
       for (int k = 0; k < 3; ++k)
         std::cout << " g" << j << k << '=' << in.metric.gamma[j][k]
                   << " inv" << j << k << '=' << g.value.inverse[j][k];
-    for (int method = 0; method < 3; ++method) {
+    for (int method = 0; method < 5; ++method) {
       const char* name = method == 0 ? "balance" :
-                         method == 1 ? "fma" : "compensated";
+                         method == 1 ? "fma" :
+                         method == 2 ? "compensated" :
+                         method == 3 ? "dd_qc" : "dd_dw2";
       const auto& c = method == 0 ? results(i).balance :
-                      method == 1 ? results(i).fma : results(i).compensated;
+                      method == 1 ? results(i).fma :
+                      method == 2 ? results(i).compensated :
+                      method == 3 ? results(i).dd_qc : results(i).dd_dw2;
       std::cout << ' ' << name
                 << "_status=" << static_cast<int>(c.status)
                 << ' ' << name
@@ -540,6 +548,7 @@ void candidate_bench(const std::vector<Input>& inputs,
   std::cout << "candidate_storage backend=" << lich::ExecutionSpace::name()
             << " balance_input_bytes=" << sizeof(lich::diagnostic::BalanceInput)
             << " highlow_bytes=" << sizeof(lich::diagnostic::HighLow)
+            << " dd_input_bytes=" << sizeof(lich::diagnostic::dd::Input)
             << " diagnostic_output_bytes=" << sizeof(CandidateSet)
             << " persistent_production_bytes_added=0\n";
   for (int group = 0; group < 2; ++group) {
@@ -555,7 +564,7 @@ void candidate_bench(const std::vector<Input>& inputs,
       host_in(i) = {outputs[fixture].conserved,g.value,inputs[fixture].eos};
     }
     Kokkos::deep_copy(device_in,host_in);
-    for (int method = 0; method < 4; ++method) {
+    for (int method = 0; method < 6; ++method) {
       auto run = [&]() {
         Kokkos::parallel_for("grhd_candidate_bench",
             Kokkos::RangePolicy<lich::ExecutionSpace>(0,batch),
@@ -571,7 +580,9 @@ void candidate_bench(const std::vector<Input>& inputs,
                 in.conserved,in.geometry,in.eos,
                 method == 1 ? lich::diagnostic::Method::balance :
                 method == 2 ? lich::diagnostic::Method::explicit_fma :
-                              lich::diagnostic::Method::compensated);
+                method == 3 ? lich::diagnostic::Method::compensated :
+                method == 4 ? lich::diagnostic::Method::dd_qc :
+                              lich::diagnostic::Method::dd_dw2);
             out = {static_cast<int>(recovered.status),recovered.iterations,
                    recovered.primitive.p};
           }
@@ -600,7 +611,9 @@ void candidate_bench(const std::vector<Input>& inputs,
                   << " group=" << (group == 0 ? "moderate" : "stress")
                   << " method=" << (method == 0 ? "production" :
                                      method == 1 ? "balance" :
-                                     method == 2 ? "fma" : "compensated")
+                                     method == 2 ? "fma" :
+                                     method == 3 ? "compensated" :
+                                     method == 4 ? "dd_qc" : "dd_dw2")
                   << " trial=" << trial << " batch=" << batch
                   << " repeats=" << repeats << " seconds=" << seconds
                   << " throughput_per_s=" << (batch*repeats/seconds)
@@ -614,11 +627,13 @@ void candidate_bench(const std::vector<Input>& inputs,
 }
 
 struct ProbeOutput {
-  Real balance, fma, compensated, D, tau, s2, s2_fma, q, v2, W;
+  Real balance, fma, compensated, dd_qc, dd_dw2;
+  Real D, tau, s2, s2_fma, q, v2, W;
   Real kinetic, thermal, kinetic_fma, thermal_fma;
   Real witness_fused, witness_separate;
   Real witness_sum_high, witness_sum_low;
   Real witness_product_high, witness_product_low;
+  lich::diagnostic::dd::Trace qc_trace, dw2_trace;
 };
 
 void candidate_probe(const std::vector<Input>& inputs,
@@ -697,16 +712,28 @@ void candidate_probe(const std::vector<Input>& inputs,
     const lich::diagnostic::BalanceInput u_fma{D,tau,s2_fma,in.eos.gamma};
     const auto u_compensated = lich::diagnostic::compensated_input(
         in.conserved,in.geometry,in.eos);
+    auto u_dd_qc = u;
+    auto u_dd_dw2 = u;
+    u_dd_qc.extended = lich::diagnostic::dd::prepare(
+        in.conserved,in.geometry,in.eos,false);
+    u_dd_dw2.extended = lich::diagnostic::dd::prepare(
+        in.conserved,in.geometry,in.eos,true);
     device_out(i) = {
         lich::diagnostic::pressure_balance(p,u,lich::diagnostic::Method::balance),
         lich::diagnostic::pressure_balance(p,u_fma,lich::diagnostic::Method::explicit_fma),
         lich::diagnostic::pressure_balance(p,u_compensated,
                                             lich::diagnostic::Method::compensated),
+        lich::diagnostic::pressure_balance(p,u_dd_qc,
+                                            lich::diagnostic::Method::dd_qc),
+        lich::diagnostic::pressure_balance(p,u_dd_dw2,
+                                            lich::diagnostic::Method::dd_dw2),
         D,tau,s2,s2_fma,q,v2,W,
         kinetic,thermal,kinetic_fma,thermal_fma,
         Kokkos::fma(witness_a,witness_b,-1.0),rounded_product-1.0,
         witness_sum.high,witness_sum.low,
-        witness_product.high,witness_product.low};
+        witness_product.high,witness_product.low,
+        lich::diagnostic::dd::trace(p,u_dd_qc.extended,false),
+        lich::diagnostic::dd::trace(p,u_dd_dw2.extended,true)};
   });
   const auto result = Kokkos::create_mirror_view_and_copy(
       Kokkos::HostSpace{},device_out);
@@ -730,6 +757,7 @@ void candidate_probe(const std::vector<Input>& inputs,
                 << " p=" << host_p(index)
                 << " balance=" << r.balance << " fma=" << r.fma
                 << " compensated=" << r.compensated
+                << " dd_qc=" << r.dd_qc << " dd_dw2=" << r.dd_dw2
                 << " D=" << r.D << " tau=" << r.tau
                 << " s2=" << r.s2 << " s2_fma=" << r.s2_fma
                 << " q=" << r.q
@@ -738,6 +766,24 @@ void candidate_probe(const std::vector<Input>& inputs,
                 << " thermal=" << r.thermal
                 << " kinetic_fma=" << r.kinetic_fma
                 << " thermal_fma=" << r.thermal_fma << '\n';
+      if (fixture == 260) {
+        const lich::diagnostic::dd::Trace traces[2]{r.qc_trace,r.dw2_trace};
+        for (int method=0;method<2;++method) {
+          const auto& t=traces[method];
+          const char* names[9]{"D","tau","s2","q","v2","W",
+                               "kinetic","thermal","residual"};
+          const lich::diagnostic::dd::Word values[9]{
+              t.D,t.tau,t.s2,t.q,t.v2,t.W,t.kinetic,t.thermal,t.residual};
+          std::cout << "candidate_dd_trace id=260 backend="
+                    << lich::ExecutionSpace::name()
+                    << " neighbor=" << neighbor
+                    << " method=" << (method==0 ? "dd_qc" : "dd_dw2");
+          for (int k=0;k<9;++k)
+            std::cout << ' ' << names[k] << "hi=" << values[k].hi
+                      << ' ' << names[k] << "lo=" << values[k].lo;
+          std::cout << '\n';
+        }
+      }
     }
 }
 

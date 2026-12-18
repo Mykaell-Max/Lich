@@ -42,7 +42,7 @@ def inspect(row, roots):
     answer = {"reference_pressure": reference[2],
               "inverse_sensitivity": relative(reference[2],
                                               reference_exact_inverse[2])}
-    for method in ("prod", "balance", "fma", "compensated"):
+    for method in ("prod", "balance", "fma", "compensated", "dd_qc", "dd_dw2"):
         status = int(row[f"{method}_status"])
         if status != 0:
             answer[method] = {"status": status}
@@ -85,7 +85,7 @@ def backend_report(name, rows, roots):
         for index, row in rows.items():
             audits[index] = inspect(row,roots)
     for group, indices in (("moderate",range(258)),("stress",range(258,262))):
-        for method in ("prod", "balance", "fma", "compensated"):
+        for method in ("prod", "balance", "fma", "compensated", "dd_qc", "dd_dw2"):
             counts = [audits[i][method] for i in indices]
             print(f"M7 candidate backend={name} group={group} method={method} "
                   f"statuses={','.join(str(x['status']) for x in counts if x['status']) or 'all_ok'} "
@@ -96,19 +96,27 @@ def backend_report(name, rows, roots):
                   f"reencode_max={maximum(audits,indices,method,'reencode')} "
                   f"iterations_mean={statistics.mean(x.get('iterations',0) for x in counts):.6g} "
                   f"iterations_max={max(x.get('iterations',0) for x in counts)}")
+            if method in ("dd_qc","dd_dw2"):
+                root_target = all(x.get("root",Decimal("Infinity")) <=
+                                  Decimal("1e-10") for x in counts)
+                print(f"M7 DD diagnostic backend={name} group={group} "
+                      f"method={method} stored_root_relative_target_1e-10="
+                      f"{'PASS' if root_target else 'FAIL'} "
+                      f"strict_brackets={sum(x.get('bracket',False) for x in counts)}/{len(counts)} "
+                      "certificate=NOT_ESTABLISHED")
     for index in range(258,262):
         row = rows[index]
         print(f"M7 candidate_stress backend={name} id={index} "
               f"p_input={row['p0']} p_hp_stored={audits[index]['reference_pressure']} "
               f"inverse_sensitivity={audits[index]['inverse_sensitivity']}")
-        for method in ("prod", "balance", "fma", "compensated"):
+        for method in ("prod", "balance", "fma", "compensated", "dd_qc", "dd_dw2"):
             print(f"  method={method} p={row[f'{method}_p']} "
                   f"audit={audits[index][method]}")
     return audits
 
 
 def compare_backends(cpu, cuda):
-    for method in ("prod", "balance", "fma", "compensated"):
+    for method in ("prod", "balance", "fma", "compensated", "dd_qc", "dd_dw2"):
         max_difference = (0.0,-1,"")
         max_pressure_relative = (0.0,-1)
         iteration_mismatch = 0
@@ -134,17 +142,23 @@ def compare_backends(cpu, cuda):
 
 
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: compare_grhd_recovery_candidates.py CPU CUDA ROOTS.txt")
+    if len(sys.argv) not in (4,5):
+        raise SystemExit("usage: compare_grhd_recovery_candidates.py CPU CUDA CPU_ROOTS.txt [CUDA_ROOTS.txt]")
     cpu,cuda = parse(sys.argv[1]),parse(sys.argv[2])
-    roots = []
+    roots,cuda_roots = [],[]
     backend_report("cpu",cpu,roots)
-    backend_report("cuda",cuda,[])
+    backend_report("cuda",cuda,cuda_roots)
     compare_backends(cpu,cuda)
     with open(sys.argv[3],"w",encoding="utf-8") as stream:
         for index, pressure in roots:
             stream.write(f"{index} {pressure:.17g}\n")
     print(f"M7 candidate reference_roots={sys.argv[3]} count={len(roots)}")
+    if len(sys.argv) == 5:
+        with open(sys.argv[4],"w",encoding="utf-8") as stream:
+            for index, pressure in cuda_roots:
+                stream.write(f"{index} {pressure:.17g}\n")
+        print(f"M7 candidate cuda_reference_roots={sys.argv[4]} "
+              f"count={len(cuda_roots)}")
 
 
 if __name__ == "__main__":
