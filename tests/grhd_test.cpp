@@ -1,0 +1,753 @@
+#include <lich/grhd.hpp>
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using lich::Real;
+namespace gh = lich::grhd;
+namespace sh = lich::srhd;
+
+void require(bool yes, const char* message) {
+  if (!yes) throw std::runtime_error(message);
+}
+
+double scaled(double a, double b) {
+  return std::abs(a - b) / std::max({1.0, std::abs(a), std::abs(b)});
+}
+
+struct Input {
+  gh::MetricPoint metric;
+  gh::Primitive primitive;
+  sh::GammaLaw eos;
+};
+
+struct Output {
+  int metric_status, state_status, recovery_status, pressure_status;
+  int source_status, stress_status;
+  gh::Densitized conserved, source, flux[3];
+  gh::StressEnergy stress;
+  gh::Primitive recovered;
+  gh::Speeds speeds[3];
+  int flux_status[3], speed_status[3], iterations;
+  Real residual;
+};
+
+gh::MetricPoint flat() {
+  gh::MetricPoint m{};
+  m.alpha = 1.0;
+  for (int i = 0; i < 3; ++i) m.gamma[i][i] = 1.0;
+  return m;
+}
+
+gh::MetricPoint transformed() {
+  auto m = flat();
+  m.alpha = 0.8;
+  m.beta[0] = 0.2 / 1.5;
+  m.gamma[0][0] = 2.25;
+  return m;
+}
+
+gh::MetricPoint curved() {
+  auto m = flat();
+  m.alpha = 0.9;
+  m.beta[0] = 0.08; m.beta[1] = -0.06; m.beta[2] = 0.04;
+  m.gamma[0][0] = 1.5; m.gamma[1][1] = 1.2; m.gamma[2][2] = 1.8;
+  m.gamma[0][1] = m.gamma[1][0] = 0.2;
+  m.gamma[0][2] = m.gamma[2][0] = -0.1;
+  m.gamma[1][2] = m.gamma[2][1] = 0.15;
+  m.d_alpha[0] = 0.07; m.d_alpha[1] = -0.04; m.d_alpha[2] = 0.03;
+  for (int k = 0; k < 3; ++k) {
+    for (int i = 0; i < 3; ++i) {
+      m.d_beta[k][i] = 0.012 * (k + 1) * (i - 1);
+      for (int j = i; j < 3; ++j) {
+        m.d_gamma[k][i][j] = m.d_gamma[k][j][i] =
+            0.008 * (k + 1) * (i + j - 1);
+      }
+    }
+  }
+  return m;
+}
+
+// Host-only reference: build the 4-metric, its inverse, and Christoffels
+// independently of the production 3+1 source and Cholesky implementation.
+struct Reference {
+  long double inv3[3][3]{}, g4[4][4]{}, inv4[4][4]{}, dg[4][4][4]{};
+  long double christoffel[4][4][4]{}, u4[4]{}, T[4][4]{};
+  long double sqrt_gamma{}, D{}, S[3]{}, tau{}, flux[3][5]{}, source[5]{};
+  long double normalization{};
+};
+
+Reference reference(const Input& in) {
+  const auto& m = in.metric;
+  const auto& p = in.primitive;
+  Reference r{};
+  const long double rho = p.rho, pressure = p.p, adiabatic = in.eos.gamma;
+  const long double shift[3]{m.beta[0],m.beta[1],m.beta[2]};
+  const long double velocity[3]{p.v[0],p.v[1],p.v[2]};
+  const long double a = m.gamma[0][0], b = m.gamma[0][1], c = m.gamma[0][2];
+  const long double d = m.gamma[1][1], e = m.gamma[1][2], f = m.gamma[2][2];
+  const long double det = a * (d*f-e*e)-b*(b*f-c*e)+c*(b*e-c*d);
+  require(det > 0.0L, "reference metric determinant");
+  r.sqrt_gamma = std::sqrt(det);
+  r.inv3[0][0] = (d*f-e*e)/det;
+  r.inv3[0][1] = r.inv3[1][0] = (c*e-b*f)/det;
+  r.inv3[0][2] = r.inv3[2][0] = (b*e-c*d)/det;
+  r.inv3[1][1] = (a*f-c*c)/det;
+  r.inv3[1][2] = r.inv3[2][1] = (b*c-a*e)/det;
+  r.inv3[2][2] = (a*d-b*b)/det;
+  const long double alpha = m.alpha;
+  r.g4[0][0] = -alpha*alpha;
+  r.inv4[0][0] = -1.0L/(alpha*alpha);
+  for (int i = 0; i < 3; ++i) {
+    r.inv4[0][i+1] = r.inv4[i+1][0] = shift[i]/(alpha*alpha);
+    for (int j = 0; j < 3; ++j) {
+      r.g4[0][0] += m.gamma[i][j]*shift[i]*shift[j];
+      r.g4[0][i+1] += m.gamma[i][j]*shift[j];
+      r.g4[i+1][j+1] = m.gamma[i][j];
+      r.inv4[i+1][j+1] = r.inv3[i][j] -
+          shift[i]*shift[j]/(alpha*alpha);
+    }
+    r.g4[i+1][0] = r.g4[0][i+1];
+  }
+  for (int k = 0; k < 3; ++k) {
+    r.dg[k+1][0][0] = -2.0L*alpha*m.d_alpha[k];
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) {
+        r.dg[k+1][0][0] += m.d_gamma[k][i][j]*shift[i]*shift[j] +
+            2.0L*m.gamma[i][j]*shift[i]*m.d_beta[k][j];
+        r.dg[k+1][0][i+1] += m.d_gamma[k][i][j]*shift[j] +
+                                  m.gamma[i][j]*m.d_beta[k][j];
+        r.dg[k+1][i+1][j+1] = m.d_gamma[k][i][j];
+      }
+    for (int i = 0; i < 3; ++i)
+      r.dg[k+1][i+1][0] = r.dg[k+1][0][i+1];
+  }
+  for (int upper = 0; upper < 4; ++upper)
+    for (int mu = 0; mu < 4; ++mu)
+      for (int nu = 0; nu < 4; ++nu)
+        for (int sigma = 0; sigma < 4; ++sigma)
+          r.christoffel[upper][mu][nu] += 0.5L*r.inv4[upper][sigma]*
+              (r.dg[mu][sigma][nu] + r.dg[nu][sigma][mu] -
+               r.dg[sigma][mu][nu]);
+  long double v2 = 0.0L;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      v2 += m.gamma[i][j]*velocity[i]*velocity[j];
+  const long double W = 1.0L/std::sqrt(1.0L-v2);
+  r.u4[0] = W/alpha;
+  for (int i = 0; i < 3; ++i)
+    r.u4[i+1] = W*(velocity[i]-shift[i]/alpha);
+  for (int mu = 0; mu < 4; ++mu)
+    for (int nu = 0; nu < 4; ++nu) {
+      r.normalization += r.g4[mu][nu]*r.u4[mu]*r.u4[nu];
+      r.T[mu][nu] = (rho + adiabatic*pressure/(adiabatic-1.0L))*
+                        r.u4[mu]*r.u4[nu] + pressure*r.inv4[mu][nu];
+    }
+  r.D = rho*alpha*r.u4[0];
+  for (int j = 0; j < 3; ++j)
+    for (int nu = 0; nu < 4; ++nu)
+      r.S[j] += alpha*r.T[0][nu]*r.g4[nu][j+1];
+  r.tau = alpha*alpha*r.T[0][0]-r.D;
+  for (int i = 0; i < 3; ++i) {
+    const long double mass = alpha*r.sqrt_gamma*rho*r.u4[i+1];
+    r.flux[i][0] = mass;
+    for (int j = 0; j < 3; ++j)
+      for (int nu = 0; nu < 4; ++nu)
+        r.flux[i][j+1] += alpha*r.sqrt_gamma*r.T[i+1][nu]*r.g4[nu][j+1];
+    r.flux[i][4] = alpha*alpha*r.sqrt_gamma*r.T[i+1][0]-mass;
+  }
+  for (int j = 0; j < 3; ++j)
+    for (int mu = 0; mu < 4; ++mu)
+      for (int nu = 0; nu < 4; ++nu)
+        for (int lambda = 0; lambda < 4; ++lambda)
+          r.source[j+1] += alpha*r.sqrt_gamma*r.T[mu][nu]*
+              r.g4[nu][lambda]*r.christoffel[lambda][mu][j+1];
+  for (int mu = 0; mu < 4; ++mu) {
+    if (mu > 0) r.source[4] +=
+        alpha*r.sqrt_gamma*r.T[mu][0]*m.d_alpha[mu-1];
+    for (int nu = 0; nu < 4; ++nu)
+      r.source[4] -= alpha*alpha*r.sqrt_gamma*r.T[mu][nu]*
+                      r.christoffel[0][mu][nu];
+  }
+  return r;
+}
+
+struct ReferenceErrors {
+  double geometry = 0.0, stress = 0.0, conserved = 0.0;
+  double flux = 0.0, source = 0.0, normalization = 0.0;
+  double pressure_root = 0.0;
+};
+
+// Separate host-only long-double bracketed pressure solve from the independently
+// contracted 4D conserved state. No production recovery routine is used here.
+long double reference_pressure(const Reference& r, long double gamma) {
+  const long double energy = r.D + r.tau;
+  long double momentum2 = 0.0L;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      momentum2 += r.inv3[i][j] * r.S[i] * r.S[j];
+  auto residual = [&](long double pressure) {
+    const long double q = energy + pressure;
+    require(q > 0.0L && q*q > momentum2,
+            "reference pressure trial inadmissible");
+    const long double W = q/std::sqrt(q*q-momentum2);
+    const long double rho = r.D/W;
+    const long double enthalpy = 1.0L + gamma*pressure/
+        ((gamma-1.0L)*rho);
+    return rho*enthalpy*W*W-pressure-energy;
+  };
+  long double lower = 0.0L;
+  long double upper = std::max(1.0L, energy);
+  require(residual(lower) <= 0.0L, "reference pressure lower bracket");
+  for (int iteration = 0; iteration < 128 && residual(upper) < 0.0L;
+       ++iteration) upper *= 2.0L;
+  require(residual(upper) >= 0.0L, "reference pressure upper bracket");
+  for (int iteration = 0; iteration < 160; ++iteration) {
+    const long double middle = lower + (upper-lower)/2.0L;
+    if (residual(middle) < 0.0L) lower = middle;
+    else upper = middle;
+  }
+  return lower + (upper-lower)/2.0L;
+}
+
+void check_reference(const Input& in, const Output& out, ReferenceErrors& error) {
+  const auto r = reference(in);
+  error.pressure_root = std::max(error.pressure_root,
+      scaled(out.recovered.p, static_cast<double>(
+          reference_pressure(r, in.eos.gamma))));
+  require(error.pressure_root <= 1e-9,
+          "independent long-double pressure recovery reference");
+  const auto geometry = gh::prepare(in.metric);
+  require(geometry.status == gh::Status::ok, "reference geometry preparation");
+  error.geometry = std::max(error.geometry,
+      scaled(geometry.value.sqrt_gamma,static_cast<double>(r.sqrt_gamma)));
+  error.geometry = std::max(error.geometry,
+      scaled(geometry.value.determinant,
+             static_cast<double>(r.sqrt_gamma*r.sqrt_gamma)));
+  require(scaled(geometry.value.sqrt_gamma,
+                 static_cast<double>(r.sqrt_gamma)) <= 1e-12 &&
+          scaled(geometry.value.determinant,
+                 static_cast<double>(r.sqrt_gamma*r.sqrt_gamma)) <= 1e-12,
+          "independent determinant reference");
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) {
+      error.geometry = std::max(error.geometry,
+          scaled(geometry.value.inverse[i][j],
+                 static_cast<double>(r.inv3[i][j])));
+      error.geometry = std::max(error.geometry,
+          scaled(geometry.value.K[i][j],
+                 static_cast<double>(-in.metric.alpha*
+                     r.christoffel[0][i+1][j+1])));
+      require(scaled(geometry.value.inverse[i][j],
+                     static_cast<double>(r.inv3[i][j])) <= 1e-12,
+              "independent inverse reference");
+      require(scaled(geometry.value.K[i][j],
+                     static_cast<double>(-in.metric.alpha*
+                         r.christoffel[0][i+1][j+1])) <= 1e-11,
+              "extrinsic curvature sign and Christoffel reference");
+      require(scaled(geometry.value.K[i][j],geometry.value.K[j][i]) <= 1e-12,
+              "extrinsic curvature symmetry");
+    }
+  error.normalization = std::max(error.normalization,
+      std::abs(static_cast<double>(r.normalization+1.0L)));
+  require(error.normalization <= 1e-10,
+          "four velocity normalization");
+  const double sg = static_cast<double>(r.sqrt_gamma);
+  const double expected[5]{sg*static_cast<double>(r.D),
+      sg*static_cast<double>(r.S[0]), sg*static_cast<double>(r.S[1]),
+      sg*static_cast<double>(r.S[2]), sg*static_cast<double>(r.tau)};
+  const double actual[5]{out.conserved.D, out.conserved.S[0],
+      out.conserved.S[1], out.conserved.S[2], out.conserved.tau};
+  for (int mu = 0; mu < 4; ++mu)
+    for (int nu = 0; nu < 4; ++nu) {
+      error.stress = std::max(error.stress,
+          scaled(out.stress.T[mu][nu], static_cast<double>(r.T[mu][nu])));
+      require(scaled(out.stress.T[mu][nu], static_cast<double>(r.T[mu][nu]))
+                  <= 1e-12, "4D stress-energy reference");
+    }
+  for (int c = 0; c < 5; ++c) {
+    error.conserved = std::max(error.conserved,
+                               scaled(actual[c], expected[c]));
+    require(scaled(actual[c], expected[c]) <= 1e-12, "4D conserved reference");
+  }
+  for (int axis = 0; axis < 3; ++axis) {
+    const double flux[5]{out.flux[axis].D, out.flux[axis].S[0],
+        out.flux[axis].S[1], out.flux[axis].S[2], out.flux[axis].tau};
+    for (int c = 0; c < 5; ++c) {
+      error.flux = std::max(error.flux,
+                         scaled(flux[c], static_cast<double>(r.flux[axis][c])));
+      require(scaled(flux[c], static_cast<double>(r.flux[axis][c])) <= 1e-12,
+              "4D coordinate flux reference");
+    }
+  }
+  const double source[5]{out.source.D, out.source.S[0], out.source.S[1],
+                          out.source.S[2], out.source.tau};
+  for (int c = 0; c < 5; ++c) {
+    error.source = std::max(error.source,
+        scaled(source[c], static_cast<double>(r.source[c])));
+    require(scaled(source[c], static_cast<double>(r.source[c])) <= 1e-11,
+            "4D Christoffel source reference");
+  }
+}
+
+std::vector<Input> fixtures() {
+  std::vector<Input> cases;
+  const gh::MetricPoint metrics[3]{flat(), transformed(), curved()};
+  const double gammas[3]{4.0/3.0, 5.0/3.0, 2.0};
+  for (int i = 0; i < 258; ++i) {
+    const double rho = std::pow(10.0, -6.0 + 9.0*(i%43)/42.0);
+    const double prho = std::pow(10.0, -4.0 + 7.0*((i*17)%43)/42.0);
+    const double vx = 0.24*std::sin(0.31*i);
+    const double vy = 0.22*std::cos(0.17*i);
+    const double vz = 0.18*std::sin(0.23*i+0.3);
+    cases.push_back({metrics[i%3], {rho, {vx,vy,vz}, rho*prho},
+                     {gammas[(i/3)%3]}});
+  }
+  cases.push_back({flat(), {1.0, {0.99995,0.0,0.0}, 1.0},
+                   {5.0/3.0}});
+  cases.push_back({curved(), {0.5, {0.6,-0.2,0.1}, 1e-6},
+                   {4.0/3.0}});
+  cases.push_back({transformed(), {1.0, {0.1,0.05,0.02}, 1e-8},
+                   {5.0/3.0}});
+  cases.push_back({curved(), {1.0, {0.8,0.0,0.0}, 0.2},
+                   {2.0}});
+  return cases;
+}
+
+std::vector<Output> evaluate(const std::vector<Input>& inputs) {
+  Kokkos::View<Input*, lich::MemorySpace> device_in("grhd_inputs", inputs.size());
+  Kokkos::View<Output*, lich::MemorySpace> device_out("grhd_outputs", inputs.size());
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  for (std::size_t i = 0; i < inputs.size(); ++i) host_in(i) = inputs[i];
+  Kokkos::deep_copy(device_in, host_in);
+  Kokkos::parallel_for("grhd_local", Kokkos::RangePolicy<lich::ExecutionSpace>(
+      0, static_cast<int>(inputs.size())), KOKKOS_LAMBDA(const int index) {
+    const Input in = device_in(index);
+    Output out{};
+    const auto geometry = gh::prepare(in.metric);
+    out.metric_status = static_cast<int>(geometry.status);
+    if (geometry.status == gh::Status::ok) {
+      const auto state = gh::to_conserved(in.primitive, geometry.value, in.eos);
+      out.state_status = static_cast<int>(state.status);
+      if (state.status == gh::Status::ok) {
+        out.conserved = state.value;
+        const auto recovery = gh::recover(state.value, geometry.value, in.eos);
+        out.recovery_status = static_cast<int>(recovery.status);
+        out.pressure_status = static_cast<int>(recovery.pressure_status);
+        out.recovered = recovery.value;
+        out.iterations = recovery.iterations;
+        out.residual = recovery.scaled_residual;
+        const auto source = gh::geometric_source(in.primitive, geometry.value,
+                                                 in.eos);
+        const auto stress = gh::stress_energy(in.primitive, geometry.value,
+                                              in.eos);
+        out.source_status = static_cast<int>(source.status);
+        out.source = source.value;
+        out.stress_status = static_cast<int>(stress.status);
+        out.stress = stress.value;
+        for (int axis = 0; axis < 3; ++axis) {
+          const auto flux = gh::coordinate_flux(in.primitive, geometry.value,
+                                                in.eos, axis);
+          const auto speeds = gh::characteristic_speeds(in.primitive,
+                                                         geometry.value,
+                                                         in.eos, axis);
+          out.flux_status[axis] = static_cast<int>(flux.status);
+          out.speed_status[axis] = static_cast<int>(speeds.status);
+          out.flux[axis] = flux.value;
+          out.speeds[axis] = speeds.value;
+        }
+      }
+    }
+    device_out(index) = out;
+  });
+  Kokkos::fence();
+  const auto host_out = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{}, device_out);
+  std::vector<Output> outputs(inputs.size());
+  for (std::size_t i = 0; i < inputs.size(); ++i) outputs[i] = host_out(i);
+  return outputs;
+}
+
+void device_invalid_tests() {
+  Kokkos::View<int*, lich::MemorySpace> codes("grhd_invalid_codes", 12);
+  const double invalid_value = std::numeric_limits<double>::quiet_NaN();
+  Kokkos::parallel_for("grhd_invalid", Kokkos::RangePolicy<lich::ExecutionSpace>(0,12),
+      KOKKOS_LAMBDA(const int index) {
+    gh::MetricPoint m{};
+    m.alpha = 1.0;
+    for (int i = 0; i < 3; ++i) m.gamma[i][i] = 1.0;
+    if (index == 0) m.alpha = 0.0;
+    if (index == 1) {
+      m.gamma[0][0] = -1.0;
+      m.gamma[1][1] = -1.0;  // determinant positive, metric indefinite
+    }
+    if (index == 2) m.gamma[0][1] = 0.01;
+    if (index == 3) m.d_gamma[0][1][1] = invalid_value;
+    if (index == 9) m.gamma[2][2] = 0.0;
+    if (index == 11) m.d_gamma[0][0][1] = 0.01;
+    const auto g = gh::prepare(m);
+    if (index <= 3 || index == 9 || index == 11) {
+      codes(index) = static_cast<int>(g.status);
+    } else if (g.status != gh::Status::ok) {
+      codes(index) = -1;
+    } else if (index == 4) {
+      codes(index) = static_cast<int>(gh::recover(
+          {-1.0,{0.0,0.0,0.0},0.0},g.value,{5.0/3.0}).status);
+    } else if (index == 5) {
+      codes(index) = static_cast<int>(gh::to_conserved(
+          {1.0,{1.0,0.0,0.0},1.0},g.value,{5.0/3.0}).status);
+    } else if (index == 6) {
+      codes(index) = static_cast<int>(gh::to_conserved(
+          {1.0,{0.1,0.0,0.0},-1.0},g.value,{5.0/3.0}).status);
+    } else if (index == 7) {
+      codes(index) = static_cast<int>(gh::to_conserved(
+          {1.0,{0.1,0.0,0.0},1.0},g.value,{1.0}).status);
+    } else if (index == 8) {
+      codes(index) = static_cast<int>(gh::to_conserved(
+          {1.0,{0.1,0.0,0.0},invalid_value},g.value,{5.0/3.0}).status);
+    } else {
+      codes(index) = static_cast<int>(gh::recover(
+          {invalid_value,{0.0,0.0,0.0},1.0},g.value,
+          {5.0/3.0}).status);
+    }
+  });
+  const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},codes);
+  const gh::Status expected[12]{gh::Status::invalid_metric,
+      gh::Status::invalid_metric, gh::Status::invalid_metric,
+      gh::Status::nonfinite_metric, gh::Status::invalid_conserved,
+      gh::Status::invalid_primitive, gh::Status::invalid_primitive,
+      gh::Status::invalid_eos, gh::Status::nonfinite_state,
+      gh::Status::invalid_metric, gh::Status::nonfinite_state,
+      gh::Status::invalid_metric};
+  for (int i = 0; i < 12; ++i)
+    require(host(i) == static_cast<int>(expected[i]),
+            "device invalid geometry or state status");
+}
+
+void dump(const std::vector<Input>& inputs, const std::vector<Output>& outputs) {
+  std::cout << std::setprecision(17);
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const auto& out = outputs[i];
+    std::cout << "fixture " << i << ' ' << out.metric_status << ' '
+              << out.state_status << ' ' << out.recovery_status << ' '
+              << out.pressure_status << ' '
+              << out.source_status << ' ' << out.stress_status << ' '
+              << out.iterations << ' '
+              << out.residual << ' ' << out.conserved.D;
+    for (double x : out.conserved.S) std::cout << ' ' << x;
+    std::cout << ' ' << out.conserved.tau << ' ' << out.recovered.rho;
+    for (double x : out.recovered.v) std::cout << ' ' << x;
+    std::cout << ' ' << out.recovered.p << ' ' << out.source.D;
+    for (double x : out.source.S) std::cout << ' ' << x;
+    std::cout << ' ' << out.source.tau;
+    for (int mu = 0; mu < 4; ++mu)
+      for (int nu = 0; nu < 4; ++nu)
+        std::cout << ' ' << out.stress.T[mu][nu];
+    for (int axis = 0; axis < 3; ++axis) {
+      std::cout << ' ' << out.flux_status[axis] << ' '
+                << out.speed_status[axis] << ' ' << out.flux[axis].D;
+      for (double x : out.flux[axis].S) std::cout << ' ' << x;
+      std::cout << ' ' << out.flux[axis].tau << ' '
+                << out.speeds[axis].minus << ' '
+                << out.speeds[axis].contact << ' '
+                << out.speeds[axis].plus;
+    }
+    std::cout << '\n';
+  }
+}
+
+double component(const gh::Densitized& u, int c) {
+  return c == 0 ? u.D : (c == 4 ? u.tau : u.S[c-1]);
+}
+
+void set_component(gh::Densitized& u, int c, double value) {
+  if (c == 0) u.D = value;
+  else if (c == 4) u.tau = value;
+  else u.S[c-1] = value;
+}
+
+void print_jacobians() {
+  std::cout << std::setprecision(17);
+  Input selected[4]{
+      {flat(), {1.0, {0.2,-0.1,0.05}, 0.5}, {5.0/3.0}},
+      {transformed(), {1.2, {0.1,0.05,-0.03}, 0.4}, {4.0/3.0}},
+      {curved(), {1.0, {0.1,-0.1,0.07}, 0.3}, {5.0/3.0}},
+      {curved(), {1.3, {-0.15,0.05,0.08}, 0.7}, {2.0}}};
+  const int axes[4]{0,0,1,2};
+  for (int fixture = 0; fixture < 4; ++fixture) {
+    const auto& in = selected[fixture];
+    const auto geo = gh::prepare(in.metric);
+    require(geo.status == gh::Status::ok, "jacobian metric");
+    const auto state = gh::to_conserved(in.primitive, geo.value, in.eos);
+    require(state.status == gh::Status::ok, "jacobian state");
+    const auto waves = gh::characteristic_speeds(in.primitive,
+                                                  geo.value, in.eos,
+                                                  axes[fixture]);
+    require(waves.status == gh::Status::ok, "jacobian waves");
+    for (int refinement = 0; refinement < 2; ++refinement) {
+      double matrix[5][5]{};
+      for (int column = 0; column < 5; ++column) {
+        const double h = 2e-4 *
+            std::max(1.0, std::abs(component(state.value, column))) /
+            (refinement == 0 ? 1.0 : 2.0);
+        for (int offset : {-2,-1,1,2}) {
+          auto perturbed = state.value;
+          set_component(perturbed, column,
+                        component(state.value, column) + offset*h);
+          const auto recovered = gh::recover(perturbed, geo.value, in.eos);
+          require(recovered.status == gh::Status::ok,
+                  "jacobian perturbed recovery");
+          const auto flux = gh::coordinate_flux(recovered.value, geo.value,
+                                                 in.eos, axes[fixture]);
+          require(flux.status == gh::Status::ok, "jacobian perturbed flux");
+          const double coefficient = offset == -2 ? 1.0 :
+                                     offset == -1 ? -8.0 :
+                                     offset == 1 ? 8.0 : -1.0;
+          for (int row = 0; row < 5; ++row)
+            matrix[row][column] += coefficient*component(flux.value,row)/(12*h);
+        }
+      }
+      std::cout << "jacobian " << fixture << ' ' << refinement << ' '
+                << axes[fixture] << ' ' << waves.minus << ' '
+                << waves.contact << ' ' << waves.plus;
+      for (const auto& row : matrix)
+        for (double x : row) std::cout << ' ' << x;
+      std::cout << '\n';
+    }
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Kokkos::ScopeGuard guard(argc, argv);
+  try {
+    const bool want_dump = argc > 1 && std::string(argv[1]) == "--dump";
+    const bool want_jacobian = argc > 1 && std::string(argv[1]) == "--jacobian";
+    require(argc == 1 || ((want_dump || want_jacobian) && argc == 2),
+            "usage: lich_grhd_test [--dump|--jacobian]");
+    if (want_jacobian) {
+      print_jacobians();
+      return 0;
+    }
+    const auto inputs = fixtures();
+    const auto outputs = evaluate(inputs);
+    device_invalid_tests();
+    ReferenceErrors reference_errors{};
+    double max_recovery = 0.0, max_stress_recovery = 0.0;
+    double max_reencoded = 0.0, max_stress_reencoded = 0.0;
+    double max_pressure_relative = 0.0;
+    double max_eos_residual = 0.0, max_stress_eos_residual = 0.0;
+    double max_root_residual = 0.0;
+    int max_iterations = 0;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto& out = outputs[i];
+      require(out.metric_status == 0 && out.state_status == 0 &&
+              out.recovery_status == 0 && out.source_status == 0 &&
+              out.stress_status == 0,
+              "fixture state status");
+      for (int axis = 0; axis < 3; ++axis)
+        require(out.flux_status[axis] == 0 && out.speed_status[axis] == 0,
+                "fixture directional status");
+      const auto& p = inputs[i].primitive;
+      const auto g = gh::prepare(inputs[i].metric);
+      require(g.status == gh::Status::ok, "fixture geometry for EOS check");
+      max_iterations = std::max(max_iterations,out.iterations);
+      max_root_residual = std::max(max_root_residual,out.residual);
+      max_pressure_relative = std::max(max_pressure_relative,
+          std::abs(p.p-out.recovered.p)/std::max(p.p,1e-12));
+      const double D = out.conserved.D/g.value.sqrt_gamma;
+      const double E = (out.conserved.tau+out.conserved.D)/g.value.sqrt_gamma;
+      const double W = 1.0/std::sqrt(1.0-gh::velocity_squared(out.recovered,
+                                                               g.value));
+      const double h = (E+out.recovered.p)/(D*W);
+      const double epsilon = h-1.0-out.recovered.p/out.recovered.rho;
+      const double eos_pressure = (inputs[i].eos.gamma-1.0)*
+                                   out.recovered.rho*epsilon;
+      const double eos_residual = std::abs(out.recovered.p-eos_pressure)/
+          std::max({out.recovered.p,eos_pressure,1e-300});
+      require(std::isfinite(eos_residual), "finite recovered EOS residual");
+      if (i < 258) {
+        require(eos_residual <= 1e-10,
+                "ordinary EOS residual from conserved energy");
+        max_eos_residual = std::max(max_eos_residual,eos_residual);
+      } else
+        max_stress_eos_residual = std::max(max_stress_eos_residual,eos_residual);
+      double recovery_error = std::max(scaled(p.rho,out.recovered.rho),
+                                       scaled(p.p,out.recovered.p));
+      for (int axis = 0; axis < 3; ++axis)
+        recovery_error = std::max(recovery_error,
+            scaled(p.v[axis],out.recovered.v[axis]));
+      if (i < 258) {
+        max_recovery = std::max(max_recovery,recovery_error);
+        require(max_recovery <= 1e-9, "ordinary primitive recovery");
+      } else {
+        max_stress_recovery = std::max(max_stress_recovery,recovery_error);
+        require(max_stress_recovery <= 1e-6, "stress primitive recovery");
+      }
+      const auto reencoded = gh::to_conserved(out.recovered,g.value,
+                                              inputs[i].eos);
+      require(reencoded.status == gh::Status::ok,
+              "recovered state re-encoding");
+      double reencode_error = std::max(
+          scaled(reencoded.value.D,out.conserved.D),
+          scaled(reencoded.value.tau,out.conserved.tau));
+      for (int axis = 0; axis < 3; ++axis)
+        reencode_error = std::max(reencode_error,
+            scaled(reencoded.value.S[axis],out.conserved.S[axis]));
+      if (i < 258) {
+        max_reencoded = std::max(max_reencoded,reencode_error);
+        require(max_reencoded <= 1e-9,
+                "ordinary conserved re-encoding");
+      } else {
+        max_stress_reencoded = std::max(max_stress_reencoded,reencode_error);
+        require(max_stress_reencoded <= 1e-6,
+                "stress conserved re-encoding");
+      }
+      if (i < 12) check_reference(inputs[i], out, reference_errors);
+      if (i < 258 && i % 3 == 0) {
+        const auto& x = inputs[i];
+        const sh::Primitive flat_p{x.primitive.rho, x.primitive.v[0],
+                                   x.primitive.v[1], x.primitive.v[2],
+                                   x.primitive.p};
+        const auto u = sh::to_conserved(flat_p, x.eos);
+        require(u.status == sh::Status::ok, "Minkowski M2 state");
+        require(scaled(out.conserved.D,u.value.D) <= 1e-12 &&
+                scaled(out.conserved.S[0],u.value.Sx) <= 1e-12 &&
+                scaled(out.conserved.S[1],u.value.Sy) <= 1e-12 &&
+                scaled(out.conserved.S[2],u.value.Sz) <= 1e-12 &&
+                scaled(out.conserved.tau,u.value.tau) <= 1e-12,
+                "Minkowski M2 conserved equivalence");
+        require(out.source.D == 0.0 && out.source.S[0] == 0.0 &&
+                out.source.S[1] == 0.0 && out.source.S[2] == 0.0 &&
+                out.source.tau == 0.0,
+                "Minkowski source exactly zero");
+        for (int axis = 0; axis < 3; ++axis) {
+          const auto f = sh::physical_flux(flat_p,x.eos,axis);
+          const auto w = sh::characteristic_speeds(flat_p,x.eos,axis);
+          require(f.status == sh::Status::ok && w.status == sh::Status::ok,
+                  "Minkowski M2 directional state");
+          require(scaled(out.flux[axis].D,f.value.D) <= 1e-12 &&
+                  scaled(out.flux[axis].S[0],f.value.Sx) <= 1e-12 &&
+                  scaled(out.flux[axis].S[1],f.value.Sy) <= 1e-12 &&
+                  scaled(out.flux[axis].S[2],f.value.Sz) <= 1e-12 &&
+                  scaled(out.flux[axis].tau,f.value.tau) <= 1e-12 &&
+                  scaled(out.speeds[axis].minus,w.value.minus) <= 1e-12 &&
+                  scaled(out.speeds[axis].contact,w.value.contact) <= 1e-12 &&
+                  scaled(out.speeds[axis].plus,w.value.plus) <= 1e-12,
+                  "Minkowski M2 flux and speed equivalence");
+        }
+      }
+    }
+    const auto geo = gh::prepare(transformed());
+    require(geo.status == gh::Status::ok &&
+            std::abs(geo.value.sqrt_gamma-1.5) <= 1e-12,
+            "transformed metric determinant");
+    const auto rest_flux = gh::coordinate_flux({1.0,{0.0,0.0,0.0},0.4},
+                                                geo.value,{5.0/3.0},0);
+    require(rest_flux.status == gh::Status::ok &&
+            std::abs(rest_flux.value.S[0] - 0.8*1.5*0.4) <= 1e-12,
+            "alpha sqrt gamma pressure factor");
+    const auto constant_source = gh::geometric_source(
+        {1.0,{0.1,0.05,-0.03},0.4},geo.value,{5.0/3.0});
+    require(constant_source.status == gh::Status::ok &&
+            constant_source.value.D == 0.0 &&
+            constant_source.value.S[0] == 0.0 &&
+            constant_source.value.S[1] == 0.0 &&
+            constant_source.value.S[2] == 0.0 &&
+            constant_source.value.tau == 0.0,
+            "constant nontrivial metric source exactly zero");
+    auto bad = flat(); bad.alpha = 0.0;
+    require(gh::prepare(bad).status == gh::Status::invalid_metric,
+            "nonpositive lapse rejection");
+    bad = flat(); bad.gamma[0][0] = -1.0; bad.gamma[1][1] = -1.0;
+    require(gh::prepare(bad).status == gh::Status::invalid_metric,
+            "positive determinant indefinite rejection");
+    bad = flat(); bad.gamma[0][1] = 0.01;
+    require(gh::prepare(bad).status == gh::Status::invalid_metric,
+            "asymmetric spatial metric rejection");
+    bad = flat(); bad.d_gamma[0][1][1] = std::numeric_limits<double>::quiet_NaN();
+    require(gh::prepare(bad).status == gh::Status::nonfinite_metric,
+            "nonfinite derivative rejection");
+    const auto flat_geo = gh::prepare(flat());
+    require(flat_geo.status == gh::Status::ok, "flat metric preparation");
+    auto fast_coordinates = flat();
+    fast_coordinates.alpha = 2.0;
+    const auto fast_geometry = gh::prepare(fast_coordinates);
+    require(fast_geometry.status == gh::Status::ok,
+            "positive fast-coordinate metric");
+    const auto fast_waves = gh::characteristic_speeds(
+        {1.0,{0.0,0.0,0.0},0.4},fast_geometry.value,{5.0/3.0},0);
+    require(fast_waves.status == gh::Status::ok &&
+            fast_waves.value.plus > 1.0 && fast_waves.value.minus < -1.0,
+            "coordinate acoustic speeds may exceed one");
+    require(gh::recover({-1.0,{0.0,0.0,0.0},0.0},flat_geo.value,
+                        {5.0/3.0}).status == gh::Status::invalid_conserved,
+            "inadmissible conserved rejection");
+    require(gh::to_conserved({1.0,{1.0,0.0,0.0},1.0},flat_geo.value,
+                            {5.0/3.0}).status == gh::Status::invalid_primitive,
+            "superluminal primitive rejection");
+    bad = flat(); bad.d_beta[0][0] = 0.2;
+    const auto shifted = gh::prepare(bad);
+    require(shifted.status == gh::Status::ok &&
+            std::abs(shifted.value.K[0][0]-0.2) <= 1e-12 &&
+            shifted.value.K[0][1] == shifted.value.K[1][0],
+            "stationary shift extrinsic curvature sign and symmetry");
+    const auto ordinary = gh::to_conserved(
+        {1.0,{0.99995,0.0,0.0},1.0},flat_geo.value,{5.0/3.0});
+    require(ordinary.status == gh::Status::ok &&
+            gh::recover(ordinary.value,flat_geo.value,{5.0/3.0}).status ==
+                gh::Status::ok, "high Lorentz factor recovery");
+    const auto cold = gh::to_conserved(
+        {1.0,{0.1,0.05,-0.02},1e-8},flat_geo.value,{5.0/3.0});
+    require(cold.status == gh::Status::ok &&
+            gh::recover(cold.value,flat_geo.value,{5.0/3.0}).status ==
+                gh::Status::ok, "near cold positive pressure recovery");
+    const auto longitudinal = gh::characteristic_speeds(
+        {1.0,{0.2/1.5,0.0,0.0},0.4},geo.value,{5.0/3.0},0);
+    const auto inertial = sh::characteristic_speeds(
+        {1.0,0.2,0.0,0.0,0.4},{5.0/3.0},0);
+    require(longitudinal.status == gh::Status::ok &&
+            inertial.status == sh::Status::ok &&
+            std::abs(longitudinal.value.minus -
+                (0.8*inertial.value.minus-0.2)/1.5) <= 1e-12 &&
+            std::abs(longitudinal.value.contact -
+                (0.8*inertial.value.contact-0.2)/1.5) <= 1e-12 &&
+            std::abs(longitudinal.value.plus -
+                (0.8*inertial.value.plus-0.2)/1.5) <= 1e-12,
+            "coordinate transformed characteristic speeds");
+    if (want_dump) dump(inputs, outputs);
+    std::cout << "M7 Stage A backend=" << lich::ExecutionSpace::name()
+              << " fixtures=" << inputs.size() << std::setprecision(17)
+              << " metric=" << reference_errors.geometry
+              << " normalization=" << reference_errors.normalization
+              << " stress=" << reference_errors.stress
+              << " conserved=" << reference_errors.conserved
+              << " flux=" << reference_errors.flux
+              << " source=" << reference_errors.source
+              << " pressure_root=" << reference_errors.pressure_root
+              << " recovery=" << max_recovery
+              << " stress_recovery=" << max_stress_recovery
+              << " reencoded=" << max_reencoded
+              << " stress_reencoded=" << max_stress_reencoded
+              << " pressure_relative=" << max_pressure_relative
+              << " eos_residual=" << max_eos_residual
+              << " stress_eos_residual=" << max_stress_eos_residual
+              << " root_residual=" << max_root_residual
+              << " max_iterations=" << max_iterations << " result=PASS\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "M7 Stage A result=FAIL reason=" << error.what() << '\n';
+    return 1;
+  }
+}
