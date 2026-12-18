@@ -1,10 +1,12 @@
 #include <lich/grhd.hpp>
 #include "grhd_recovery_candidates.hpp"
+#include "grhd_adaptive_recovery.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -431,6 +433,185 @@ std::vector<Output> evaluate(const std::vector<Input>& inputs) {
   return outputs;
 }
 
+std::vector<Input> adaptive_fixtures() {
+  auto cases=fixtures();
+  // Host-generated, deterministic independent sample. Seed and ranges are
+  // fixed here and printed by the diagnostic driver; no existing case changes.
+  std::uint32_t state=0x00c0ffeeu;
+  const auto uniform=[&state]() {
+    state=1664525u*state+1013904223u;
+    return static_cast<double>(state >> 8)/16777216.0;
+  };
+  for (int n=0;n<96;++n) {
+    gh::MetricPoint m=flat();
+    const double a=0.6+2.4*uniform(),b=0.6+2.4*uniform();
+    const double c=0.6+2.4*uniform();
+    m.gamma[0][0]=a; m.gamma[1][1]=b; m.gamma[2][2]=c;
+    const double xy=0.08*std::sqrt(a*b)*(2.0*uniform()-1.0);
+    const double xz=0.08*std::sqrt(a*c)*(2.0*uniform()-1.0);
+    const double yz=0.08*std::sqrt(b*c)*(2.0*uniform()-1.0);
+    m.gamma[0][1]=m.gamma[1][0]=xy;
+    m.gamma[0][2]=m.gamma[2][0]=xz;
+    m.gamma[1][2]=m.gamma[2][1]=yz;
+    m.alpha=0.6+1.4*uniform();
+    for (int i=0;i<3;++i) m.beta[i]=0.2*(2.0*uniform()-1.0);
+    double dir[3]{2.0*uniform()-1.0,2.0*uniform()-1.0,
+                  2.0*uniform()-1.0};
+    double length2=0.0;
+    for (int i=0;i<3;++i)
+      for (int j=0;j<3;++j) length2+=m.gamma[i][j]*dir[i]*dir[j];
+    const double speed=n%7==0 ? 0.99875 : 0.05+0.94*uniform();
+    const double scale=speed/std::sqrt(length2);
+    const double rho=std::pow(10.0,-4.0+7.0*uniform());
+    const double ratio=std::pow(10.0,-8.0+10.0*uniform());
+    cases.push_back({m,{rho,{scale*dir[0],scale*dir[1],scale*dir[2]},
+                        rho*ratio},{n%3==0 ? 4.0/3.0 :
+                                    n%3==1 ? 5.0/3.0 : 2.0}});
+  }
+  return cases;
+}
+
+struct AdaptiveSet {
+  lich::diagnostic::adaptive::Result dd,filter,state,filter_shadow,state_shadow;
+};
+
+struct AdaptiveUnitOutput {
+  int positive,negative,uncertain,fp64_signs,dd_signs;
+};
+
+void adaptive_unit() {
+  namespace ad=lich::diagnostic::adaptive;
+  const auto g=gh::prepare(flat());
+  require(g.status==gh::Status::ok,"adaptive unit metric");
+  const sh::GammaLaw eos{2.0};
+  const gh::Primitive primitive{1.0,{0.0,0.0,0.0},1.0};
+  const auto conserved=gh::to_conserved(primitive,g.value,eos);
+  require(conserved.status==gh::Status::ok,"adaptive unit conserved");
+  Kokkos::View<AdaptiveUnitOutput*,lich::MemorySpace> device_out(
+      "adaptive_unit",1);
+  const auto weighted=conserved.value;
+  const auto geometry=g.value;
+  Kokkos::parallel_for("grhd_adaptive_unit",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,1),
+      KOKKOS_LAMBDA(const int i) {
+    auto u=ad::prepare(weighted,geometry,eos);
+    ad::Counts counts{};
+    bool escalated=false;
+    const auto positive=ad::sign(0.5,u,weighted,geometry,eos,
+        ad::Strategy::per_residual,true,escalated,counts);
+    const auto negative=ad::sign(2.0,u,weighted,geometry,eos,
+        ad::Strategy::per_residual,true,escalated,counts);
+    const auto zero=ad::sign(1.0,u,weighted,geometry,eos,
+        ad::Strategy::per_residual,true,escalated,counts);
+    device_out(i)={positive.value,negative.value,zero.uncertain ? 1 : 0,
+                   counts.fp64_signs,counts.dd_signs};
+  });
+  const auto result=Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_out);
+  require(result(0).positive>0 && result(0).negative<0 &&
+          result(0).uncertain==1 && result(0).fp64_signs>=2 &&
+          result(0).dd_signs>=1,"adaptive sign/uncertainty unit");
+  std::cout<<"M7 adaptive_unit backend="<<lich::ExecutionSpace::name()
+           <<" positive="<<result(0).positive
+           <<" negative="<<result(0).negative
+           <<" exact_root_uncertain="<<result(0).uncertain
+           <<" fp64_signs="<<result(0).fp64_signs
+           <<" dd_signs="<<result(0).dd_signs<<" result=PASS\n";
+}
+
+void adaptive_study(const std::vector<Input>& inputs,
+                    const std::vector<Output>& outputs) {
+  namespace ad=lich::diagnostic::adaptive;
+  Kokkos::View<Input*,lich::MemorySpace> device_in("adaptive_in",inputs.size());
+  Kokkos::View<gh::Densitized*,lich::MemorySpace> device_u("adaptive_u",inputs.size());
+  Kokkos::View<AdaptiveSet*,lich::MemorySpace> device_out("adaptive_out",inputs.size());
+  auto host_in=Kokkos::create_mirror_view(device_in);
+  auto host_u=Kokkos::create_mirror_view(device_u);
+  for (std::size_t i=0;i<inputs.size();++i) {
+    host_in(i)=inputs[i]; host_u(i)=outputs[i].conserved;
+  }
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::deep_copy(device_u,host_u);
+  Kokkos::parallel_for("grhd_adaptive_study",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,static_cast<int>(inputs.size())),
+      KOKKOS_LAMBDA(const int i) {
+    const Input in=device_in(i);
+    const auto g=gh::prepare(in.metric);
+    AdaptiveSet row{};
+    if (g.status==gh::Status::ok) {
+      row.dd=ad::recover(device_u(i),g.value,in.eos,
+                         ad::Strategy::unconditional_dd,false);
+      row.filter=ad::recover(device_u(i),g.value,in.eos,
+                             ad::Strategy::per_residual,false);
+      row.state=ad::recover(device_u(i),g.value,in.eos,
+                            ad::Strategy::per_state,false);
+      row.filter_shadow=ad::recover(device_u(i),g.value,in.eos,
+                                    ad::Strategy::per_residual,true);
+      row.state_shadow=ad::recover(device_u(i),g.value,in.eos,
+                                   ad::Strategy::per_state,true);
+    }
+    device_out(i)=row;
+  });
+  const auto result=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},device_out);
+  std::cout<<std::setprecision(17)
+           <<"adaptive_domain seed=0x00c0ffee generated=96 "
+           <<"rho=1e-4..1e3 p_over_rho=1e-8..1e2 speed=0.05..0.99875 "
+           <<"metric_diagonal=0.6..3 off_diagonal_correlation<=0.08 "
+           <<"alpha=0.6..2 shift_component=-0.2..0.2\n";
+  for (std::size_t i=0;i<inputs.size();++i) {
+    const auto& in=inputs[i];
+    const auto& original=outputs[i];
+    const auto g=gh::prepare(in.metric);
+    require(g.status==gh::Status::ok && original.state_status==0,
+            "adaptive fixture geometry/conserved state");
+    std::cout<<"adaptive_case id="<<i
+             <<" kind="<<(i<258 ? "moderate" : i<262 ? "stress" : "adversarial")
+             <<" backend="<<lich::ExecutionSpace::name()
+             <<" Gamma="<<in.eos.gamma<<" rho0="<<in.primitive.rho
+             <<" p0="<<in.primitive.p
+             <<" sqrtgamma="<<g.value.sqrt_gamma
+             <<" UbarD="<<original.conserved.D
+             <<" UbarTau="<<original.conserved.tau
+             <<" prod_status="<<original.recovery_status
+             <<" prod_iterations="<<original.iterations
+             <<" prod_rho="<<original.recovered.rho
+             <<" prod_p="<<original.recovered.p;
+    for (int k=0;k<3;++k)
+      std::cout<<" UbarS"<<k<<'='<<original.conserved.S[k]
+               <<" v0"<<k<<'='<<in.primitive.v[k]
+               <<" prod_v"<<k<<'='<<original.recovered.v[k];
+    for (int j=0;j<3;++j)
+      for (int k=0;k<3;++k)
+        std::cout<<" g"<<j<<k<<'='<<in.metric.gamma[j][k]
+                 <<" inv"<<j<<k<<'='<<g.value.inverse[j][k];
+    const ad::Result methods[5]{result(i).dd,result(i).filter,result(i).state,
+                                result(i).filter_shadow,result(i).state_shadow};
+    const char* names[5]{"dd","filter","state","filter_shadow","state_shadow"};
+    for (int m=0;m<5;++m) {
+      const auto& r=methods[m];
+      const auto& c=r.candidate;
+      std::cout<<' '<<names[m]<<"_status="<<static_cast<int>(c.status)
+               <<' '<<names[m]<<"_iterations="<<c.iterations
+               <<' '<<names[m]<<"_rho="<<c.primitive.rho
+               <<' '<<names[m]<<"_p="<<c.primitive.p
+               <<' '<<names[m]<<"_low="<<c.pressure_low
+               <<' '<<names[m]<<"_high="<<c.pressure_high
+               <<' '<<names[m]<<"_residual="<<c.pressure_residual
+               <<' '<<names[m]<<"_fp64_signs="<<r.counts.fp64_signs
+               <<' '<<names[m]<<"_dd_signs="<<r.counts.dd_signs
+               <<' '<<names[m]<<"_shadow_checks="<<r.counts.shadow_checks
+               <<' '<<names[m]<<"_false_safe="<<r.counts.false_safe
+               <<' '<<names[m]<<"_uncertain="<<r.counts.uncertain
+               <<' '<<names[m]<<"_escalated="<<r.counts.escalated
+               <<' '<<names[m]<<"_dd_states="<<r.counts.dd_states
+               <<' '<<names[m]<<"_final_dd_checks="<<r.counts.final_dd_checks;
+      for (int k=0;k<3;++k)
+        std::cout<<' '<<names[m]<<"_v"<<k<<'='<<c.primitive.v[k];
+    }
+    std::cout<<'\n';
+  }
+}
+
 struct CandidateSet {
   lich::diagnostic::Candidate balance, fma, compensated, dd_qc, dd_dw2;
 };
@@ -536,6 +717,77 @@ struct BenchInput {
   sh::GammaLaw eos;
 };
 
+struct AdaptiveProbeOutput {
+  Real fp64,estimated_error,dd;
+  int estimate_usable;
+};
+
+void adaptive_probe(const std::vector<Input>& inputs,
+                    const std::vector<Output>& outputs,
+                    const char* reference_path) {
+  std::ifstream reference(reference_path);
+  require(bool(reference),"open adaptive reference roots");
+  constexpr int neighbors=5;
+  const int total=static_cast<int>(inputs.size())*neighbors;
+  Kokkos::View<BenchInput*,lich::MemorySpace> device_in("adaptive_probe_in",total);
+  Kokkos::View<Real*,lich::MemorySpace> device_p("adaptive_probe_p",total);
+  Kokkos::View<AdaptiveProbeOutput*,lich::MemorySpace> device_out(
+      "adaptive_probe_out",total);
+  auto host_in=Kokkos::create_mirror_view(device_in);
+  auto host_p=Kokkos::create_mirror_view(device_p);
+  for (int fixture=0;fixture<static_cast<int>(inputs.size());++fixture) {
+    int identifier=-1;
+    Real root=0.0;
+    require(bool(reference>>identifier>>root) && identifier==fixture &&
+            root>0.0 && std::isfinite(root),"ordered adaptive roots");
+    Real pressures[neighbors]{root,root,root,root,root};
+    pressures[1]=std::nextafter(root,0.0);
+    pressures[2]=std::nextafter(pressures[1],0.0);
+    pressures[3]=std::nextafter(root,std::numeric_limits<Real>::infinity());
+    pressures[4]=std::nextafter(pressures[3],
+                              std::numeric_limits<Real>::infinity());
+    const auto g=gh::prepare(inputs[fixture].metric);
+    require(g.status==gh::Status::ok,"adaptive probe metric");
+    for (int neighbor=0;neighbor<neighbors;++neighbor) {
+      const int index=fixture*neighbors+neighbor;
+      host_in(index)={outputs[fixture].conserved,g.value,inputs[fixture].eos};
+      host_p(index)=pressures[neighbor];
+    }
+  }
+  int extra=-1;
+  require(!(reference>>extra),"adaptive root file length");
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::deep_copy(device_p,host_p);
+  Kokkos::parallel_for("grhd_adaptive_probe",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,total),
+      KOKKOS_LAMBDA(const int i) {
+    const auto in=device_in(i);
+    const auto u=lich::diagnostic::adaptive::prepare(in.conserved,
+                                                     in.geometry,in.eos);
+    const auto estimate=lich::diagnostic::adaptive::estimate(device_p(i),u);
+    const auto extended=lich::diagnostic::dd::prepare(in.conserved,
+                                                     in.geometry,in.eos,true);
+    const auto value=lich::diagnostic::dd::pressure_balance(
+        device_p(i),extended,true);
+    device_out(i)={estimate.residual,estimate.error,value.hi+value.lo,
+                   estimate.usable ? 1 : 0};
+  });
+  const auto result=Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_out);
+  std::cout<<std::setprecision(17);
+  for (int fixture=0;fixture<static_cast<int>(inputs.size());++fixture)
+    for (int neighbor=0;neighbor<neighbors;++neighbor) {
+      const int i=fixture*neighbors+neighbor;
+      std::cout<<"adaptive_probe id="<<fixture
+               <<" backend="<<lich::ExecutionSpace::name()
+               <<" neighbor="<<neighbor<<" p="<<host_p(i)
+               <<" fp64="<<result(i).fp64
+               <<" estimate="<<result(i).estimated_error
+               <<" usable="<<result(i).estimate_usable
+               <<" dd="<<result(i).dd<<'\n';
+    }
+}
+
 struct BenchOutput {
   int status, iterations;
   Real pressure;
@@ -621,6 +873,112 @@ void candidate_bench(const std::vector<Input>& inputs,
                   << " max_iterations=" << max_iterations
                   << " failures=" << failures
                   << " pressure_checksum=" << pressure_sum << '\n';
+      }
+    }
+  }
+}
+
+struct AdaptiveBenchOutput {
+  int status,iterations;
+  Real pressure;
+  lich::diagnostic::adaptive::Counts counts;
+};
+
+void adaptive_bench(const std::vector<Input>& inputs,
+                    const std::vector<Output>& outputs) {
+  namespace ad=lich::diagnostic::adaptive;
+  constexpr int batch=2048,repeats=4,trials=3;
+  const int fractions[5]{0,1,10,50,100};
+  std::cout<<std::setprecision(17)
+           <<"adaptive_bench_metadata batch="<<batch<<" repeats="<<repeats
+           <<" trials="<<trials<<" difficult_set=4_stress_plus_96_adversarial"
+           <<" timing=kernel_launch_and_fence_only\n";
+  for (const int fraction:fractions) {
+    int difficult_count=0;
+    Kokkos::View<BenchInput*,lich::MemorySpace> device_in("adaptive_bench_in",batch);
+    Kokkos::View<AdaptiveBenchOutput*,lich::MemorySpace> device_out(
+        "adaptive_bench_out",batch);
+    auto host_in=Kokkos::create_mirror_view(device_in);
+    for (int i=0;i<batch;++i) {
+      const bool difficult=(i%100)<fraction;
+      difficult_count+=difficult ? 1 : 0;
+      const int fixture=difficult ?
+          (i%2==0 ? 258+(i/2)%4 : 262+(i/2)%96) : i%258;
+      const auto g=gh::prepare(inputs[fixture].metric);
+      require(g.status==gh::Status::ok && outputs[fixture].state_status==0,
+              "adaptive benchmark fixture");
+      host_in(i)={outputs[fixture].conserved,g.value,inputs[fixture].eos};
+    }
+    Kokkos::deep_copy(device_in,host_in);
+    for (int method=0;method<4;++method) {
+      const auto run=[&]() {
+        Kokkos::parallel_for("grhd_adaptive_bench",
+            Kokkos::RangePolicy<lich::ExecutionSpace>(0,batch),
+            KOKKOS_LAMBDA(const int i) {
+          const auto in=device_in(i);
+          AdaptiveBenchOutput out{};
+          if (method==0) {
+            const auto r=gh::recover(in.conserved,in.geometry,in.eos);
+            out.status=static_cast<int>(r.status);
+            out.iterations=r.iterations;
+            out.pressure=r.value.p;
+          } else {
+            const ad::Strategy strategy=method==1 ? ad::Strategy::unconditional_dd :
+                method==2 ? ad::Strategy::per_residual : ad::Strategy::per_state;
+            const auto r=ad::recover(in.conserved,in.geometry,in.eos,
+                                     strategy,false);
+            out.status=static_cast<int>(r.candidate.status);
+            out.iterations=r.candidate.iterations;
+            out.pressure=r.candidate.primitive.p;
+            out.counts=r.counts;
+          }
+          device_out(i)=out;
+        });
+        Kokkos::fence();
+      };
+      run();
+      for (int trial=0;trial<trials;++trial) {
+        const auto start=std::chrono::steady_clock::now();
+        for (int repeat=0;repeat<repeats;++repeat) run();
+        const double seconds=std::chrono::duration<double>(
+            std::chrono::steady_clock::now()-start).count();
+        const auto host_out=Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{},device_out);
+        long long iterations=0,fp64=0,dd=0,escalated=0,dd_states=0;
+        long long uncertain=0,final_dd=0;
+        int max_iterations=0,failures=0;
+        double checksum=0.0;
+        for (int i=0;i<batch;++i) {
+          const auto& r=host_out(i);
+          iterations+=r.iterations;
+          max_iterations=std::max(max_iterations,r.iterations);
+          fp64+=r.counts.fp64_signs;
+          dd+=r.counts.dd_signs;
+          escalated+=r.counts.escalated;
+          dd_states+=r.counts.dd_states;
+          uncertain+=r.counts.uncertain;
+          final_dd+=r.counts.final_dd_checks;
+          failures+=r.status!=0;
+          checksum+=r.pressure;
+        }
+        std::cout<<"adaptive_bench backend="<<lich::ExecutionSpace::name()
+                 <<" difficult_percent="<<fraction
+                 <<" difficult_count="<<difficult_count
+                 <<" method="<<(method==0 ? "production" :
+                                   method==1 ? "dd" :
+                                   method==2 ? "filter" : "state")
+                 <<" trial="<<trial<<" batch="<<batch
+                 <<" repeats="<<repeats<<" seconds="<<seconds
+                 <<" throughput_per_s="<<(batch*repeats/seconds)
+                 <<" mean_iterations="<<double(iterations)/batch
+                 <<" max_iterations="<<max_iterations
+                 <<" fp64_signs="<<fp64<<" dd_signs="<<dd
+                 <<" escalated_states="<<escalated
+                 <<" dd_states="<<dd_states
+                 <<" final_dd_checks="<<final_dd
+                 <<" uncertain="<<uncertain
+                 <<" failures="<<failures
+                 <<" pressure_checksum="<<checksum<<'\n';
       }
     }
   }
@@ -1079,12 +1437,33 @@ int main(int argc, char** argv) {
         std::string(argv[1]) == "--candidate-bench";
     const bool want_candidate_probe = argc > 1 &&
         std::string(argv[1]) == "--candidate-probe";
+    const bool want_adaptive_study = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-study";
+    const bool want_adaptive_bench = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-bench";
+    const bool want_adaptive_probe = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-probe";
+    const bool want_adaptive_unit = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-unit";
     require(argc == 1 || ((want_dump || want_jacobian || want_stress ||
-            want_candidate_study || want_candidate_bench) && argc == 2) ||
-            (want_candidate_probe && argc == 3),
-            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt]");
+            want_candidate_study || want_candidate_bench ||
+            want_adaptive_study || want_adaptive_bench || want_adaptive_unit) && argc == 2) ||
+            ((want_candidate_probe || want_adaptive_probe) && argc == 3),
+            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt]");
     if (want_jacobian) {
       print_jacobians();
+      return 0;
+    }
+    if (want_adaptive_unit) {
+      adaptive_unit();
+      return 0;
+    }
+    if (want_adaptive_study || want_adaptive_bench || want_adaptive_probe) {
+      const auto adaptive_inputs=adaptive_fixtures();
+      const auto adaptive_outputs=evaluate(adaptive_inputs);
+      if (want_adaptive_study) adaptive_study(adaptive_inputs,adaptive_outputs);
+      else if (want_adaptive_bench) adaptive_bench(adaptive_inputs,adaptive_outputs);
+      else adaptive_probe(adaptive_inputs,adaptive_outputs,argv[2]);
       return 0;
     }
     const auto inputs = fixtures();
