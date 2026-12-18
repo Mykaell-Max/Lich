@@ -5,7 +5,7 @@ revision="$(git rev-parse HEAD)"
 test "$revision" = "$(git rev-parse origin/main)"
 test -z "$(git status --porcelain)"
 printf 'REVISION=%s DIAGNOSTIC_ONLY=YES\n' "$revision"
-mkdir -p build/m7-recovery-experiment
+mkdir -p build/m7-recovery-compensated
 
 cpu_prefix="${LICH_CPU_KOKKOS_PREFIX:-$HOME/libs/kokkos-cpu-install}"
 cuda_prefix="${LICH_CUDA_KOKKOS_PREFIX:-$HOME/libs/kokkos-install}"
@@ -18,15 +18,16 @@ cmake --build --preset morgoth-cpu-release --target lich_grhd_test --parallel 12
 cmake --preset morgoth-cuda-release -DCMAKE_CXX_COMPILER="$cuda_cxx" -DCMAKE_PREFIX_PATH="$cuda_prefix" -DKokkos_DIR="$cuda_prefix/lib/cmake/Kokkos"
 cmake --build --preset morgoth-cuda-release --target lich_grhd_test --parallel 12
 
-./build/morgoth-cpu-release/lich_grhd_test --candidate-study > build/m7-recovery-experiment/cpu-study.txt
-./build/morgoth-cuda-release/lich_grhd_test --candidate-study > build/m7-recovery-experiment/cuda-study.txt
-python3 tests/compare_grhd_recovery_candidates.py build/m7-recovery-experiment/cpu-study.txt build/m7-recovery-experiment/cuda-study.txt build/m7-recovery-experiment/reference-roots.txt | tee build/m7-recovery-experiment/report.txt
+./build/morgoth-cpu-release/lich_grhd_test --candidate-study > build/m7-recovery-compensated/cpu-study.txt
+./build/morgoth-cuda-release/lich_grhd_test --candidate-study > build/m7-recovery-compensated/cuda-study.txt
+python3 tests/compare_grhd_recovery_candidates.py build/m7-recovery-compensated/cpu-study.txt build/m7-recovery-compensated/cuda-study.txt build/m7-recovery-compensated/reference-roots.txt | tee build/m7-recovery-compensated/report.txt
 
-./build/morgoth-cpu-release/lich_grhd_test --candidate-probe build/m7-recovery-experiment/reference-roots.txt > build/m7-recovery-experiment/cpu-probe.txt
-./build/morgoth-cuda-release/lich_grhd_test --candidate-probe build/m7-recovery-experiment/reference-roots.txt > build/m7-recovery-experiment/cuda-probe.txt
-./build/morgoth-cpu-release/lich_grhd_test --candidate-bench > build/m7-recovery-experiment/cpu-bench.txt
-./build/morgoth-cuda-release/lich_grhd_test --candidate-bench > build/m7-recovery-experiment/cuda-bench.txt
-python3 tests/summarize_grhd_recovery_experiment.py build/m7-recovery-experiment/cpu-study.txt build/m7-recovery-experiment/cuda-study.txt build/m7-recovery-experiment/cpu-probe.txt build/m7-recovery-experiment/cuda-probe.txt build/m7-recovery-experiment/cpu-bench.txt build/m7-recovery-experiment/cuda-bench.txt | tee -a build/m7-recovery-experiment/report.txt
+./build/morgoth-cpu-release/lich_grhd_test --candidate-probe build/m7-recovery-compensated/reference-roots.txt > build/m7-recovery-compensated/cpu-probe.txt
+./build/morgoth-cuda-release/lich_grhd_test --candidate-probe build/m7-recovery-compensated/reference-roots.txt > build/m7-recovery-compensated/cuda-probe.txt
+./build/morgoth-cpu-release/lich_grhd_test --candidate-bench > build/m7-recovery-compensated/cpu-bench.txt
+./build/morgoth-cuda-release/lich_grhd_test --candidate-bench > build/m7-recovery-compensated/cuda-bench.txt
+grep '^candidate_storage' build/m7-recovery-compensated/cpu-bench.txt build/m7-recovery-compensated/cuda-bench.txt
+python3 tests/summarize_grhd_recovery_experiment.py build/m7-recovery-compensated/cpu-study.txt build/m7-recovery-compensated/cuda-study.txt build/m7-recovery-compensated/cpu-probe.txt build/m7-recovery-compensated/cuda-probe.txt build/m7-recovery-compensated/cpu-bench.txt build/m7-recovery-compensated/cuda-bench.txt | tee -a build/m7-recovery-compensated/report.txt
 
 printf 'COMPILER_AND_KOKKOS_METADATA\n'
 grep -E '^(CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS_RELEASE:|Kokkos_DIR:)' build/morgoth-cpu-release/CMakeCache.txt build/morgoth-cuda-release/CMakeCache.txt
@@ -35,6 +36,6 @@ grep -E '^(CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS_RELEASE:|Kokkos_DIR:)' build/morg
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 grep -m1 'model name' /proc/cpuinfo
 printf 'REPORT_SHA256\n'
-sha256sum build/m7-recovery-experiment/report.txt build/m7-recovery-experiment/*-study.txt build/m7-recovery-experiment/*-probe.txt build/m7-recovery-experiment/*-bench.txt
+sha256sum build/m7-recovery-compensated/report.txt build/m7-recovery-compensated/*-study.txt build/m7-recovery-compensated/*-probe.txt build/m7-recovery-compensated/*-bench.txt
 test -z "$(git status --porcelain)"
 printf 'GIT_STATUS=CLEAN REVISION=%s DIAGNOSTIC_ONLY=YES\n' "$revision"

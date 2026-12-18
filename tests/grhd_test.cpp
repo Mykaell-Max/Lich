@@ -431,8 +431,8 @@ std::vector<Output> evaluate(const std::vector<Input>& inputs) {
   return outputs;
 }
 
-struct CandidatePair {
-  lich::diagnostic::Candidate balance, fma;
+struct CandidateSet {
+  lich::diagnostic::Candidate balance, fma, compensated;
 };
 
 void candidate_study(const std::vector<Input>& inputs,
@@ -441,7 +441,7 @@ void candidate_study(const std::vector<Input>& inputs,
   Kokkos::View<Input*, lich::MemorySpace> device_in("candidate_inputs",inputs.size());
   Kokkos::View<gh::Densitized*, lich::MemorySpace> device_u(
       "candidate_conserved",inputs.size());
-  Kokkos::View<CandidatePair*, lich::MemorySpace> device_results(
+  Kokkos::View<CandidateSet*, lich::MemorySpace> device_results(
       "candidate_results",inputs.size());
   auto host_in = Kokkos::create_mirror_view(device_in);
   auto host_u = Kokkos::create_mirror_view(device_u);
@@ -455,12 +455,14 @@ void candidate_study(const std::vector<Input>& inputs,
       Kokkos::RangePolicy<lich::ExecutionSpace>(0,static_cast<int>(inputs.size())),
       KOKKOS_LAMBDA(const int i) {
     const auto g = gh::prepare(device_in(i).metric);
-    CandidatePair row{};
+    CandidateSet row{};
     if (g.status == gh::Status::ok) {
       row.balance = recover_candidate(device_u(i),g.value,device_in(i).eos,
                                        Method::balance);
       row.fma = recover_candidate(device_u(i),g.value,device_in(i).eos,
                                    Method::explicit_fma);
+      row.compensated = recover_candidate(device_u(i),g.value,device_in(i).eos,
+                                           Method::compensated);
     }
     device_results(i) = row;
   });
@@ -493,24 +495,27 @@ void candidate_study(const std::vector<Input>& inputs,
       for (int k = 0; k < 3; ++k)
         std::cout << " g" << j << k << '=' << in.metric.gamma[j][k]
                   << " inv" << j << k << '=' << g.value.inverse[j][k];
-    for (int method = 0; method < 2; ++method) {
-      const auto& c = method == 0 ? results(i).balance : results(i).fma;
-      std::cout << ' ' << (method == 0 ? "balance" : "fma")
+    for (int method = 0; method < 3; ++method) {
+      const char* name = method == 0 ? "balance" :
+                         method == 1 ? "fma" : "compensated";
+      const auto& c = method == 0 ? results(i).balance :
+                      method == 1 ? results(i).fma : results(i).compensated;
+      std::cout << ' ' << name
                 << "_status=" << static_cast<int>(c.status)
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_iterations=" << c.iterations
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_rho=" << c.primitive.rho
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_p=" << c.primitive.p
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_low=" << c.pressure_low
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_high=" << c.pressure_high
-                << ' ' << (method == 0 ? "balance" : "fma")
+                << ' ' << name
                 << "_residual=" << c.pressure_residual;
       for (int k = 0; k < 3; ++k)
-        std::cout << ' ' << (method == 0 ? "balance" : "fma")
+        std::cout << ' ' << name
                   << "_v" << k << '=' << c.primitive.v[k];
     }
     std::cout << '\n';
@@ -532,6 +537,11 @@ void candidate_bench(const std::vector<Input>& inputs,
                      const std::vector<Output>& outputs) {
   constexpr int trials = 3, repeats = 4, batch = 2048;
   std::cout << std::setprecision(17);
+  std::cout << "candidate_storage backend=" << lich::ExecutionSpace::name()
+            << " balance_input_bytes=" << sizeof(lich::diagnostic::BalanceInput)
+            << " highlow_bytes=" << sizeof(lich::diagnostic::HighLow)
+            << " diagnostic_output_bytes=" << sizeof(CandidateSet)
+            << " persistent_production_bytes_added=0\n";
   for (int group = 0; group < 2; ++group) {
     const int first = group == 0 ? 0 : 258;
     const int count = group == 0 ? 258 : 4;
@@ -545,7 +555,7 @@ void candidate_bench(const std::vector<Input>& inputs,
       host_in(i) = {outputs[fixture].conserved,g.value,inputs[fixture].eos};
     }
     Kokkos::deep_copy(device_in,host_in);
-    for (int method = 0; method < 3; ++method) {
+    for (int method = 0; method < 4; ++method) {
       auto run = [&]() {
         Kokkos::parallel_for("grhd_candidate_bench",
             Kokkos::RangePolicy<lich::ExecutionSpace>(0,batch),
@@ -560,7 +570,8 @@ void candidate_bench(const std::vector<Input>& inputs,
             const auto recovered = lich::diagnostic::recover_candidate(
                 in.conserved,in.geometry,in.eos,
                 method == 1 ? lich::diagnostic::Method::balance :
-                              lich::diagnostic::Method::explicit_fma);
+                method == 2 ? lich::diagnostic::Method::explicit_fma :
+                              lich::diagnostic::Method::compensated);
             out = {static_cast<int>(recovered.status),recovered.iterations,
                    recovered.primitive.p};
           }
@@ -588,7 +599,8 @@ void candidate_bench(const std::vector<Input>& inputs,
         std::cout << "candidate_bench backend=" << lich::ExecutionSpace::name()
                   << " group=" << (group == 0 ? "moderate" : "stress")
                   << " method=" << (method == 0 ? "production" :
-                                     method == 1 ? "balance" : "fma")
+                                     method == 1 ? "balance" :
+                                     method == 2 ? "fma" : "compensated")
                   << " trial=" << trial << " batch=" << batch
                   << " repeats=" << repeats << " seconds=" << seconds
                   << " throughput_per_s=" << (batch*repeats/seconds)
@@ -602,9 +614,11 @@ void candidate_bench(const std::vector<Input>& inputs,
 }
 
 struct ProbeOutput {
-  Real balance, fma, D, tau, s2, s2_fma, q, v2, W;
+  Real balance, fma, compensated, D, tau, s2, s2_fma, q, v2, W;
   Real kinetic, thermal, kinetic_fma, thermal_fma;
   Real witness_fused, witness_separate;
+  Real witness_sum_high, witness_sum_low;
+  Real witness_product_high, witness_product_low;
 };
 
 void candidate_probe(const std::vector<Input>& inputs,
@@ -676,14 +690,23 @@ void candidate_probe(const std::vector<Input>& inputs,
     const Real witness_a = 1.0 + 0x1p-27;
     const Real witness_b = 1.0 - 0x1p-27;
     volatile Real rounded_product = witness_a*witness_b;
+    const auto witness_sum = lich::diagnostic::two_sum(1.0,0x1p-53);
+    const auto witness_product = lich::diagnostic::two_product(
+        witness_a,witness_b);
     const lich::diagnostic::BalanceInput u{D,tau,s2,in.eos.gamma};
     const lich::diagnostic::BalanceInput u_fma{D,tau,s2_fma,in.eos.gamma};
+    const auto u_compensated = lich::diagnostic::compensated_input(
+        in.conserved,in.geometry,in.eos);
     device_out(i) = {
         lich::diagnostic::pressure_balance(p,u,lich::diagnostic::Method::balance),
         lich::diagnostic::pressure_balance(p,u_fma,lich::diagnostic::Method::explicit_fma),
+        lich::diagnostic::pressure_balance(p,u_compensated,
+                                            lich::diagnostic::Method::compensated),
         D,tau,s2,s2_fma,q,v2,W,
         kinetic,thermal,kinetic_fma,thermal_fma,
-        Kokkos::fma(witness_a,witness_b,-1.0),rounded_product-1.0};
+        Kokkos::fma(witness_a,witness_b,-1.0),rounded_product-1.0,
+        witness_sum.high,witness_sum.low,
+        witness_product.high,witness_product.low};
   });
   const auto result = Kokkos::create_mirror_view_and_copy(
       Kokkos::HostSpace{},device_out);
@@ -696,12 +719,17 @@ void candidate_probe(const std::vector<Input>& inputs,
         std::cout << "candidate_fma_witness backend="
                   << lich::ExecutionSpace::name()
                   << " fused=" << r.witness_fused
-                  << " separate=" << r.witness_separate << '\n';
+                  << " separate=" << r.witness_separate
+                  << " sum_high=" << r.witness_sum_high
+                  << " sum_low=" << r.witness_sum_low
+                  << " product_high=" << r.witness_product_high
+                  << " product_low=" << r.witness_product_low << '\n';
       std::cout << "candidate_probe id=" << fixture
                 << " backend=" << lich::ExecutionSpace::name()
                 << " neighbor=" << neighbor
                 << " p=" << host_p(index)
                 << " balance=" << r.balance << " fma=" << r.fma
+                << " compensated=" << r.compensated
                 << " D=" << r.D << " tau=" << r.tau
                 << " s2=" << r.s2 << " s2_fma=" << r.s2_fma
                 << " q=" << r.q

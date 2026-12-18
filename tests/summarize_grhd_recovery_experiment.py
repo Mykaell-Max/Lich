@@ -47,21 +47,31 @@ def probe_report(backend, study, path):
         raise ValueError(f"missing FMA witness in {path}")
     fused = float(witness[0]["fused"])
     separate = float(witness[0]["separate"])
+    sum_high = float(witness[0]["sum_high"])
+    sum_low = float(witness[0]["sum_low"])
+    product_high = float(witness[0]["product_high"])
+    product_low = float(witness[0]["product_low"])
+    expected = (fused == -2**-54 and separate == 0.0 and
+                sum_high == 1.0 and sum_low == 2**-53 and
+                product_high == 1.0 and product_low == -2**-54)
     print(f"M7 fma_witness backend={backend} fused={fused:.17g} "
           f"separate={separate:.17g} "
+          f"sum_high={sum_high:.17g} sum_low={sum_low:.17g} "
+          f"product_high={product_high:.17g} product_low={product_low:.17g} "
           f"expected_fused={-2**-54:.17g} "
-          f"result={'PASS' if fused == -2**-54 and separate == 0.0 else 'UNEXPECTED'}")
+          f"result={'PASS' if expected else 'UNEXPECTED'}")
     probes = records(path,"candidate_probe")
     if len(probes) != 262*5:
         raise ValueError(f"expected 1310 probe rows in {path}, got {len(probes)}")
-    mismatches = {method: 0 for method in ("balance","fma")}
-    unresolved = {method: 0 for method in ("balance","fma")}
-    worst = {method: (Decimal(0),-1,-1) for method in ("balance","fma")}
+    methods = ("balance","fma","compensated")
+    mismatches = {method: 0 for method in methods}
+    unresolved = {method: 0 for method in methods}
+    worst = {method: (Decimal(0),-1,-1) for method in methods}
     for row in probes:
         fixture, neighbor = int(row["id"]),int(row["neighbor"])
         reference = reference_balance(study[fixture],exact(row["p"]))
         hp_residual = reference["residual"]
-        for method in ("balance","fma"):
+        for method in methods:
             fp_residual = exact(row[method])
             if fp_residual == 0 and hp_residual != 0:
                 unresolved[method] += 1
@@ -83,6 +93,7 @@ def probe_report(backend, study, path):
             print(f"M7 probe backend={backend} id=260 neighbor={neighbor} "
                   f"p={row['p']} hp_residual={hp_residual:.14E} "
                   f"balance={row['balance']} fma={row['fma']} "
+                  f"compensated={row['compensated']} "
                   f"hp_s2={reference['s2']:.17E} fp_s2={row['s2']} "
                   f"fp_s2_fma={row['s2_fma']} "
                   f"hp_q={reference['q']:.17E} fp_q={row['q']} "
@@ -90,7 +101,7 @@ def probe_report(backend, study, path):
                   f"hp_kinetic={reference['kinetic']:.17E} "
                   f"hp_thermal={reference['thermal']:.17E} "
                   f"intermediate_error_over_p={errors}")
-    for method in ("balance","fma"):
+    for method in methods:
         print(f"M7 probe_summary backend={backend} method={method} "
               f"sign_mismatch={mismatches[method]}/1310 "
               f"unresolved_zero={unresolved[method]}/1310 "
@@ -99,11 +110,11 @@ def probe_report(backend, study, path):
 
 def bench_report(backend, path):
     rows = records(path,"candidate_bench")
-    if len(rows) != 18:
-        raise ValueError(f"expected 18 benchmark trials in {path}, got {len(rows)}")
+    if len(rows) != 24:
+        raise ValueError(f"expected 24 benchmark trials in {path}, got {len(rows)}")
     medians = {}
     for group in ("moderate","stress"):
-        for method in ("production","balance","fma"):
+        for method in ("production","balance","fma","compensated"):
             selected = [r for r in rows if r["group"] == group and
                         r["method"] == method]
             if sorted(int(r["trial"]) for r in selected) != [0,1,2]:

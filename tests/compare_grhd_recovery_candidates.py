@@ -42,7 +42,7 @@ def inspect(row, roots):
     answer = {"reference_pressure": reference[2],
               "inverse_sensitivity": relative(reference[2],
                                               reference_exact_inverse[2])}
-    for method in ("prod", "balance", "fma"):
+    for method in ("prod", "balance", "fma", "compensated"):
         status = int(row[f"{method}_status"])
         if status != 0:
             answer[method] = {"status": status}
@@ -85,7 +85,7 @@ def backend_report(name, rows, roots):
         for index, row in rows.items():
             audits[index] = inspect(row,roots)
     for group, indices in (("moderate",range(258)),("stress",range(258,262))):
-        for method in ("prod", "balance", "fma"):
+        for method in ("prod", "balance", "fma", "compensated"):
             counts = [audits[i][method] for i in indices]
             print(f"M7 candidate backend={name} group={group} method={method} "
                   f"statuses={','.join(str(x['status']) for x in counts if x['status']) or 'all_ok'} "
@@ -101,14 +101,14 @@ def backend_report(name, rows, roots):
         print(f"M7 candidate_stress backend={name} id={index} "
               f"p_input={row['p0']} p_hp_stored={audits[index]['reference_pressure']} "
               f"inverse_sensitivity={audits[index]['inverse_sensitivity']}")
-        for method in ("prod", "balance", "fma"):
+        for method in ("prod", "balance", "fma", "compensated"):
             print(f"  method={method} p={row[f'{method}_p']} "
                   f"audit={audits[index][method]}")
     return audits
 
 
 def compare_backends(cpu, cuda):
-    for method in ("prod", "balance", "fma"):
+    for method in ("prod", "balance", "fma", "compensated"):
         max_difference = (0.0,-1,"")
         max_pressure_relative = (0.0,-1)
         iteration_mismatch = 0
