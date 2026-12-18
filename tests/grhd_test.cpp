@@ -545,6 +545,8 @@ void stress_diagnostics(const std::vector<Input>& inputs,
               << " root_residual=" << out.residual
               << " bracket_low=" << trace.low*trace.scale
               << " bracket_high=" << trace.high*trace.scale
+              << " bracket_low_x=" << trace.low
+              << " bracket_high_x=" << trace.high
               << " bracket_scale=" << trace.scale
               << " bracket_root=" << trace.root
               << " bracket_iterations=" << trace.iterations

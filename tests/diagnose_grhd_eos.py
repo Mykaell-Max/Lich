@@ -123,10 +123,13 @@ def scaled(a, b):
     return abs(a-b)/max(Decimal(1),abs(a),abs(b))
 
 
-def fp64_eos(row, alternative):
+def fp64_eos(row, alternative, primitive=None):
     gamma = float(row["Gamma"])
-    rho, p = float(row["rho1"]), float(row["p1"])
-    v = [float(row[f"v1{i}"]) for i in range(3)]
+    if primitive is None:
+        rho, p = float(row["rho1"]), float(row["p1"])
+        v = [float(row[f"v1{i}"]) for i in range(3)]
+    else:
+        rho, v, p = primitive
     g = [[float(row[f"g{i}{j}"]) for j in range(3)] for i in range(3)]
     v2 = sum(g[i][j]*v[i]*v[j] for i in range(3) for j in range(3))
     W = 1/math.sqrt(1-v2)
@@ -144,6 +147,75 @@ def fp64_eos(row, alternative):
     p_eos = (gamma-1)*rho*epsilon
     return abs(p-p_eos)/max(p,p_eos,1e-300), \
            abs(p-p_eos)/max(1,abs(p),abs(p_eos)), p_eos
+
+
+def stable_float_root(row, use_stored_inverse):
+    """Diagnostic FP64 bisection of the energy balance, never production code."""
+    gamma = float(row["Gamma"])
+    sqrt_gamma = float(row["sqrtgamma"])
+    D = float(row["UbarD"])/sqrt_gamma
+    tau = float(row["UbarTau"])/sqrt_gamma
+    E = D+tau
+    S = [float(row[f"UbarS{i}"])/sqrt_gamma for i in range(3)]
+    if use_stored_inverse:
+        inverse = [[float(row[f"inv{i}{j}"]) for j in range(3)]
+                   for i in range(3)]
+    else:
+        _, inverse_hp, _ = metric(row)
+        inverse = [[float(x) for x in row_inverse]
+                   for row_inverse in inverse_hp]
+    raised = [math.fsum(inverse[i][j]*S[j] for j in range(3))
+              for i in range(3)]
+    s2 = math.fsum(S[i]*raised[i] for i in range(3))
+    factor = gamma/(gamma-1)
+
+    def residual(p):
+        q = E+p
+        v2 = s2/(q*q)
+        W = 1/math.sqrt(1-v2)
+        W2minus1 = W*W*v2
+        Wminus1 = W2minus1/(W+1)
+        return math.fsum((tau, -D*Wminus1,
+                          -p*(factor*(W*W)-1)))
+
+    low, high = 0.0, max(1.0,E)
+    if not residual(low) > 0:
+        raise ValueError("stable FP64 lower bracket failed")
+    for _ in range(128):
+        if residual(high) < 0:
+            break
+        high *= 2
+    else:
+        raise ValueError("stable FP64 upper bracket failed")
+    reason = "stagnation"
+    for iteration in range(120):
+        mid = low+0.5*(high-low)
+        if mid == low or mid == high:
+            break
+        value = residual(mid)
+        if not math.isfinite(value):
+            raise ValueError("stable FP64 residual nonfinite")
+        if value > 0:
+            low = mid
+        else:
+            high = mid
+    else:
+        iteration = 120
+        reason = "iteration_limit"
+    p = low+0.5*(high-low)
+    q = E+p
+    v = [raised[i]/q for i in range(3)]
+    g = [[float(row[f"g{i}{j}"]) for j in range(3)] for i in range(3)]
+    v2 = math.fsum(g[i][j]*v[i]*v[j]
+                   for i in range(3) for j in range(3))
+    W = 1/math.sqrt(1-v2)
+    rho = D/W
+    W2minus1 = W*W*v2
+    Wminus1 = W2minus1/(W+1)
+    epsilon = math.fsum((tau,-D*Wminus1,-p*W2minus1))/(D*W)
+    p_eos = (gamma-1)*rho*epsilon
+    eos_relative = abs(p-p_eos)/max(p,p_eos,1e-300)
+    return p, rho, v, eos_relative, iteration, reason, low, high
 
 
 def describe(row):
@@ -167,6 +239,13 @@ def describe(row):
     reconstructed_stored_metric = conserved(rho1,v1,p1,gamma,g,sqrt_stored)
     naive_rel, naive_scaled, _ = fp64_eos(row,False)
     stable_rel, stable_scaled, _ = fp64_eos(row,True)
+    hp_root_rounded = (float(from_stored[0]),
+                       [float(x) for x in from_stored[1]],
+                       float(from_stored[2]))
+    hp_root_naive_rel, _, _ = fp64_eos(row,False,hp_root_rounded)
+    hp_root_stable_rel, _, _ = fp64_eos(row,True,hp_root_rounded)
+    float_root_stored = stable_float_root(row,True)
+    float_root_exact_inverse = stable_float_root(row,False)
     # Evaluate the current pressure through the same thermodynamic identity
     # in 100-digit arithmetic, using exact stored FP64 conserved values.
     D, tau = stored[0]/sqrt_stored, stored[4]/sqrt_stored
@@ -175,8 +254,9 @@ def describe(row):
     epsilon_from_energy = h_from_energy-1-p1/rho1
     hp_eos_p = (gamma-1)*rho1*epsilon_from_energy
     hp_residual = relative(p1,hp_eos_p)
-    bracket_low = exact(row["bracket_low"])
-    bracket_high = exact(row["bracket_high"])
+    bracket_scale = exact(row["bracket_scale"])
+    bracket_low = exact(row["bracket_low_x"])*bracket_scale
+    bracket_high = exact(row["bracket_high_x"])*bracket_scale
     bracket_width_relative = (bracket_high-bracket_low)/abs(from_stored[2])
     bracket_replay_matches = (
         int(row["bracket_iterations"]) == int(row["iterations"])
@@ -196,6 +276,8 @@ def describe(row):
         "naive_rel": naive_rel,
         "naive_scaled": naive_scaled,
         "stable_rel": stable_rel,
+        "hp_root_naive_fp64_rel": hp_root_naive_rel,
+        "hp_root_stable_fp64_rel": hp_root_stable_rel,
         "stable_scaled": stable_scaled,
         "hp_evaluation_rel": hp_residual,
         "hp_generated_p": from_generated[2],
@@ -224,10 +306,16 @@ def describe(row):
         "fp64_vs_stored_root_p_rel": relative(p1,from_stored[2]),
         "stored_inverse_p_rel": relative(from_stored_inverse[2],
                                           from_stored[2]),
+        "float_root_stored": float_root_stored,
+        "float_root_exact_inverse": float_root_exact_inverse,
+        "float_root_stored_vs_hp_rel": relative(
+            exact(str(float_root_stored[0])),from_stored[2]),
+        "float_root_exact_inverse_vs_hp_rel": relative(
+            exact(str(float_root_exact_inverse[0])),from_stored[2]),
         "ideal_root_p_rel": relative(from_generated[2],p0),
         "iterations": int(row["iterations"]),
         "root_residual": row["root_residual"],
-        "bracket": (row["bracket_low"],row["bracket_high"]),
+        "bracket": (bracket_low,bracket_high),
         "bracket_width_relative": bracket_width_relative,
         "bracket_contains_stored_root": (
             bracket_low <= from_stored[2] <= bracket_high),
@@ -276,6 +364,8 @@ def main():
                       f"h0={short(data['h0'])} h1={short(data['h1'])}")
                 print(f"M7 EOS {label} naive_relative={short(data['naive_rel'])} "
                       f"stable_relative={short(data['stable_rel'])} "
+                      f"hp_root_naive_fp64_relative={short(data['hp_root_naive_fp64_rel'])} "
+                      f"hp_root_stable_fp64_relative={short(data['hp_root_stable_fp64_rel'])} "
                       f"cpp_naive_relative={short(data['cpp_eos_naive_relative'])} "
                       f"cpp_stable_relative={short(data['cpp_eos_stable_relative'])} "
                       f"naive_scaled={short(data['naive_scaled'])} "
@@ -303,17 +393,28 @@ def main():
                       f"ideal_root_p_relative={short(data['ideal_root_p_rel'])}")
                 print(f"M7 EOS {label} iterations={data['iterations']} "
                       f"root_residual={data['root_residual']} "
-                      f"bracket={data['bracket']} "
+                      f"bracket={short(list(data['bracket']))} "
                       f"bracket_width_relative={short(data['bracket_width_relative'])} "
                       f"bracket_contains_stored_root={data['bracket_contains_stored_root']} "
                       f"bracket_reason={data['bracket_reason']} "
                       f"bracket_iterations={data['bracket_iterations']} "
                       f"bracket_pressure_delta={data['bracket_pressure_delta']} "
                       f"bracket_replay_matches={data['bracket_replay_matches']}")
+                for inverse_name in ("stored","exact_inverse"):
+                    candidate = data[f"float_root_{inverse_name}"]
+                    print(f"M7 EOS prototype {label} inverse={inverse_name} "
+                          f"p={candidate[0]:.17g} rho={candidate[1]:.17g} "
+                          f"v={candidate[2]} eos_relative={candidate[3]:.17g} "
+                          f"iterations={candidate[4]} reason={candidate[5]} "
+                          f"bracket=({candidate[6]:.17g},{candidate[7]:.17g}) "
+                          f"vs_hp_stored_relative={short(data[f'float_root_{inverse_name}_vs_hp_rel'])}")
                 for name in ("naive_rel","stable_rel","cpp_eos_naive_relative",
                              "cpp_eos_stable_relative","hp_evaluation_rel",
                              "stored_vs_initial_p_rel","fp64_vs_stored_root_p_rel",
-                             "naive_scaled","stable_scaled"):
+                             "naive_scaled","stable_scaled",
+                             "hp_root_naive_fp64_rel","hp_root_stable_fp64_rel",
+                             "float_root_stored_vs_hp_rel",
+                             "float_root_exact_inverse_vs_hp_rel"):
                     key = (name,data["backend"])
                     if key not in maxima or data[name] > maxima[key][0]:
                         maxima[key] = (data[name],fixture)
