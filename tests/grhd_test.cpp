@@ -1,9 +1,12 @@
 #include <lich/grhd.hpp>
+#include "grhd_recovery_candidates.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -428,6 +431,288 @@ std::vector<Output> evaluate(const std::vector<Input>& inputs) {
   return outputs;
 }
 
+struct CandidatePair {
+  lich::diagnostic::Candidate balance, fma;
+};
+
+void candidate_study(const std::vector<Input>& inputs,
+                     const std::vector<Output>& outputs) {
+  using namespace lich::diagnostic;
+  Kokkos::View<Input*, lich::MemorySpace> device_in("candidate_inputs",inputs.size());
+  Kokkos::View<gh::Densitized*, lich::MemorySpace> device_u(
+      "candidate_conserved",inputs.size());
+  Kokkos::View<CandidatePair*, lich::MemorySpace> device_results(
+      "candidate_results",inputs.size());
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  auto host_u = Kokkos::create_mirror_view(device_u);
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    host_in(i) = inputs[i];
+    host_u(i) = outputs[i].conserved;
+  }
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::deep_copy(device_u,host_u);
+  Kokkos::parallel_for("grhd_candidate_study",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,static_cast<int>(inputs.size())),
+      KOKKOS_LAMBDA(const int i) {
+    const auto g = gh::prepare(device_in(i).metric);
+    CandidatePair row{};
+    if (g.status == gh::Status::ok) {
+      row.balance = recover_candidate(device_u(i),g.value,device_in(i).eos,
+                                       Method::balance);
+      row.fma = recover_candidate(device_u(i),g.value,device_in(i).eos,
+                                   Method::explicit_fma);
+    }
+    device_results(i) = row;
+  });
+  const auto results = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_results);
+  std::cout << std::setprecision(17);
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const auto g = gh::prepare(inputs[i].metric);
+    require(g.status == gh::Status::ok,"candidate metric");
+    const auto& in = inputs[i];
+    const auto& out = outputs[i];
+    std::cout << "candidate_case id=" << i << " kind="
+              << (i < 258 ? "moderate" : "stress")
+              << " backend=" << lich::ExecutionSpace::name()
+              << " Gamma=" << in.eos.gamma
+              << " rho0=" << in.primitive.rho
+              << " p0=" << in.primitive.p
+              << " sqrtgamma=" << g.value.sqrt_gamma
+              << " UbarD=" << out.conserved.D
+              << " UbarTau=" << out.conserved.tau
+              << " prod_status=" << out.recovery_status
+              << " prod_iterations=" << out.iterations
+              << " prod_rho=" << out.recovered.rho
+              << " prod_p=" << out.recovered.p;
+    for (int k = 0; k < 3; ++k)
+      std::cout << " UbarS" << k << '=' << out.conserved.S[k]
+                << " v0" << k << '=' << in.primitive.v[k]
+                << " prod_v" << k << '=' << out.recovered.v[k];
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k)
+        std::cout << " g" << j << k << '=' << in.metric.gamma[j][k]
+                  << " inv" << j << k << '=' << g.value.inverse[j][k];
+    for (int method = 0; method < 2; ++method) {
+      const auto& c = method == 0 ? results(i).balance : results(i).fma;
+      std::cout << ' ' << (method == 0 ? "balance" : "fma")
+                << "_status=" << static_cast<int>(c.status)
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_iterations=" << c.iterations
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_rho=" << c.primitive.rho
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_p=" << c.primitive.p
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_low=" << c.pressure_low
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_high=" << c.pressure_high
+                << ' ' << (method == 0 ? "balance" : "fma")
+                << "_residual=" << c.pressure_residual;
+      for (int k = 0; k < 3; ++k)
+        std::cout << ' ' << (method == 0 ? "balance" : "fma")
+                  << "_v" << k << '=' << c.primitive.v[k];
+    }
+    std::cout << '\n';
+  }
+}
+
+struct BenchInput {
+  gh::Densitized conserved;
+  gh::Geometry geometry;
+  sh::GammaLaw eos;
+};
+
+struct BenchOutput {
+  int status, iterations;
+  Real pressure;
+};
+
+void candidate_bench(const std::vector<Input>& inputs,
+                     const std::vector<Output>& outputs) {
+  constexpr int trials = 3, repeats = 4, batch = 2048;
+  std::cout << std::setprecision(17);
+  for (int group = 0; group < 2; ++group) {
+    const int first = group == 0 ? 0 : 258;
+    const int count = group == 0 ? 258 : 4;
+    Kokkos::View<BenchInput*, lich::MemorySpace> device_in("bench_in",batch);
+    Kokkos::View<BenchOutput*, lich::MemorySpace> device_out("bench_out",batch);
+    auto host_in = Kokkos::create_mirror_view(device_in);
+    for (int i = 0; i < batch; ++i) {
+      const int fixture = first + i%count;
+      const auto g = gh::prepare(inputs[fixture].metric);
+      require(g.status == gh::Status::ok,"benchmark metric");
+      host_in(i) = {outputs[fixture].conserved,g.value,inputs[fixture].eos};
+    }
+    Kokkos::deep_copy(device_in,host_in);
+    for (int method = 0; method < 3; ++method) {
+      auto run = [&]() {
+        Kokkos::parallel_for("grhd_candidate_bench",
+            Kokkos::RangePolicy<lich::ExecutionSpace>(0,batch),
+            KOKKOS_LAMBDA(const int i) {
+          const auto in = device_in(i);
+          BenchOutput out{};
+          if (method == 0) {
+            const auto recovered = gh::recover(in.conserved,in.geometry,in.eos);
+            out = {static_cast<int>(recovered.status),recovered.iterations,
+                   recovered.value.p};
+          } else {
+            const auto recovered = lich::diagnostic::recover_candidate(
+                in.conserved,in.geometry,in.eos,
+                method == 1 ? lich::diagnostic::Method::balance :
+                              lich::diagnostic::Method::explicit_fma);
+            out = {static_cast<int>(recovered.status),recovered.iterations,
+                   recovered.primitive.p};
+          }
+          device_out(i) = out;
+        });
+        Kokkos::fence();
+      };
+      run();  // untimed warm-up on the same batch
+      for (int trial = 0; trial < trials; ++trial) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int repetition = 0; repetition < repeats; ++repetition) run();
+        const double seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now()-start).count();
+        const auto host_out = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{},device_out);
+        long long sum_iterations = 0;
+        int max_iterations = 0, failures = 0;
+        double pressure_sum = 0.0;
+        for (int i = 0; i < batch; ++i) {
+          sum_iterations += host_out(i).iterations;
+          max_iterations = std::max(max_iterations,host_out(i).iterations);
+          failures += host_out(i).status != 0;
+          pressure_sum += host_out(i).pressure;
+        }
+        std::cout << "candidate_bench backend=" << lich::ExecutionSpace::name()
+                  << " group=" << (group == 0 ? "moderate" : "stress")
+                  << " method=" << (method == 0 ? "production" :
+                                     method == 1 ? "balance" : "fma")
+                  << " trial=" << trial << " batch=" << batch
+                  << " repeats=" << repeats << " seconds=" << seconds
+                  << " throughput_per_s=" << (batch*repeats/seconds)
+                  << " mean_iterations=" << double(sum_iterations)/batch
+                  << " max_iterations=" << max_iterations
+                  << " failures=" << failures
+                  << " pressure_checksum=" << pressure_sum << '\n';
+      }
+    }
+  }
+}
+
+struct ProbeOutput {
+  Real balance, fma, D, tau, s2, s2_fma, q, v2, W;
+  Real kinetic, thermal, kinetic_fma, thermal_fma;
+  Real witness_fused, witness_separate;
+};
+
+void candidate_probe(const std::vector<Input>& inputs,
+                     const std::vector<Output>& outputs,
+                     const char* reference_path) {
+  std::ifstream reference(reference_path);
+  require(bool(reference),"open candidate reference roots");
+  constexpr int neighbors = 5;
+  const int total = static_cast<int>(inputs.size())*neighbors;
+  Kokkos::View<BenchInput*, lich::MemorySpace> device_in("probe_in",total);
+  Kokkos::View<Real*, lich::MemorySpace> device_p("probe_p",total);
+  Kokkos::View<ProbeOutput*, lich::MemorySpace> device_out("probe_out",total);
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  auto host_p = Kokkos::create_mirror_view(device_p);
+  for (int fixture = 0; fixture < static_cast<int>(inputs.size()); ++fixture) {
+    int identifier = -1;
+    Real root = 0.0;
+    require(bool(reference >> identifier >> root) && identifier == fixture &&
+            root > 0.0 && std::isfinite(root),"ordered candidate reference roots");
+    Real pressures[neighbors]{root,root,root,root,root};
+    pressures[1] = std::nextafter(root,0.0);
+    pressures[2] = std::nextafter(pressures[1],0.0);
+    pressures[3] = std::nextafter(root,std::numeric_limits<Real>::infinity());
+    pressures[4] = std::nextafter(pressures[3],
+                                   std::numeric_limits<Real>::infinity());
+    const auto g = gh::prepare(inputs[fixture].metric);
+    require(g.status == gh::Status::ok,"probe geometry");
+    for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
+      const int index = fixture*neighbors+neighbor;
+      host_in(index) = {outputs[fixture].conserved,g.value,inputs[fixture].eos};
+      host_p(index) = pressures[neighbor];
+    }
+  }
+  int extra = -1;
+  require(!(reference >> extra),"candidate reference root count");
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::deep_copy(device_p,host_p);
+  Kokkos::parallel_for("grhd_candidate_probe",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,total),
+      KOKKOS_LAMBDA(const int i) {
+    const auto in = device_in(i);
+    const Real D = in.conserved.D/in.geometry.sqrt_gamma;
+    const Real tau = in.conserved.tau/in.geometry.sqrt_gamma;
+    Real S[3]{}, raised[3]{}, raised_fma[3]{};
+    for (int j = 0; j < 3; ++j) S[j] = in.conserved.S[j]/in.geometry.sqrt_gamma;
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k)
+      {
+        raised[j] += in.geometry.inverse[j][k]*S[k];
+        raised_fma[j] = Kokkos::fma(in.geometry.inverse[j][k],S[k],raised_fma[j]);
+      }
+    Real s2 = 0.0, s2_fma = 0.0;
+    for (int j = 0; j < 3; ++j) {
+      s2 += S[j]*raised[j];
+      s2_fma = Kokkos::fma(S[j],raised_fma[j],s2_fma);
+    }
+    const Real p = device_p(i);
+    const Real q = D+tau+p;
+    const Real v2 = s2/(q*q);
+    const Real W = 1.0/Kokkos::sqrt(1.0-v2);
+    const Real v2_fma = s2_fma/(q*q);
+    const Real W_fma = 1.0/Kokkos::sqrt(1.0-v2_fma);
+    const Real kinetic = D*(W*W*v2/(W+1.0));
+    const Real thermal = p*((in.eos.gamma/(in.eos.gamma-1.0))*W*W-1.0);
+    const Real kinetic_fma = D*(Kokkos::fma(W_fma*W_fma,v2_fma,0.0)/
+                                (W_fma+1.0));
+    const Real thermal_fma = p*Kokkos::fma(
+        in.eos.gamma/(in.eos.gamma-1.0),W_fma*W_fma,-1.0);
+    const Real witness_a = 1.0 + 0x1p-27;
+    const Real witness_b = 1.0 - 0x1p-27;
+    volatile Real rounded_product = witness_a*witness_b;
+    const lich::diagnostic::BalanceInput u{D,tau,s2,in.eos.gamma};
+    const lich::diagnostic::BalanceInput u_fma{D,tau,s2_fma,in.eos.gamma};
+    device_out(i) = {
+        lich::diagnostic::pressure_balance(p,u,lich::diagnostic::Method::balance),
+        lich::diagnostic::pressure_balance(p,u_fma,lich::diagnostic::Method::explicit_fma),
+        D,tau,s2,s2_fma,q,v2,W,
+        kinetic,thermal,kinetic_fma,thermal_fma,
+        Kokkos::fma(witness_a,witness_b,-1.0),rounded_product-1.0};
+  });
+  const auto result = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_out);
+  std::cout << std::setprecision(17);
+  for (int fixture = 0; fixture < static_cast<int>(inputs.size()); ++fixture)
+    for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
+      const int index = fixture*neighbors+neighbor;
+      const auto& r = result(index);
+      if (index == 0)
+        std::cout << "candidate_fma_witness backend="
+                  << lich::ExecutionSpace::name()
+                  << " fused=" << r.witness_fused
+                  << " separate=" << r.witness_separate << '\n';
+      std::cout << "candidate_probe id=" << fixture
+                << " backend=" << lich::ExecutionSpace::name()
+                << " neighbor=" << neighbor
+                << " p=" << host_p(index)
+                << " balance=" << r.balance << " fma=" << r.fma
+                << " D=" << r.D << " tau=" << r.tau
+                << " s2=" << r.s2 << " s2_fma=" << r.s2_fma
+                << " q=" << r.q
+                << " v2=" << r.v2 << " W=" << r.W
+                << " kinetic=" << r.kinetic
+                << " thermal=" << r.thermal
+                << " kinetic_fma=" << r.kinetic_fma
+                << " thermal_fma=" << r.thermal_fma << '\n';
+    }
+}
+
 struct DiagnosticInput {
   gh::MetricPoint metric;
   gh::Densitized conserved;
@@ -714,14 +999,34 @@ int main(int argc, char** argv) {
     const bool want_jacobian = argc > 1 && std::string(argv[1]) == "--jacobian";
     const bool want_stress = argc > 1 &&
         std::string(argv[1]) == "--stress-diagnostics";
-    require(argc == 1 || ((want_dump || want_jacobian || want_stress) && argc == 2),
-            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics]");
+    const bool want_candidate_study = argc > 1 &&
+        std::string(argv[1]) == "--candidate-study";
+    const bool want_candidate_bench = argc > 1 &&
+        std::string(argv[1]) == "--candidate-bench";
+    const bool want_candidate_probe = argc > 1 &&
+        std::string(argv[1]) == "--candidate-probe";
+    require(argc == 1 || ((want_dump || want_jacobian || want_stress ||
+            want_candidate_study || want_candidate_bench) && argc == 2) ||
+            (want_candidate_probe && argc == 3),
+            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt]");
     if (want_jacobian) {
       print_jacobians();
       return 0;
     }
     const auto inputs = fixtures();
     const auto outputs = evaluate(inputs);
+    if (want_candidate_study) {
+      candidate_study(inputs,outputs);
+      return 0;
+    }
+    if (want_candidate_bench) {
+      candidate_bench(inputs,outputs);
+      return 0;
+    }
+    if (want_candidate_probe) {
+      candidate_probe(inputs,outputs,argv[2]);
+      return 0;
+    }
     if (want_stress) {
       stress_diagnostics(inputs,outputs);
       return 0;
