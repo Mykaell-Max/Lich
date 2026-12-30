@@ -41,8 +41,8 @@ def solve(lower, right):
                  lower[i][i])
     x=[Decimal(0)]*3
     for i in (2,1,0):
-        x[i]=(y[i]-sum(lower[k][i]*x[k] for k in range(i+1,3))) /
-              lower[i][i]
+        x[i]=((y[i]-sum(lower[k][i]*x[k] for k in range(i+1,3))) /
+              lower[i][i])
     return y,x
 
 
