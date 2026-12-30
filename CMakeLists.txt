@@ -43,6 +43,8 @@ target_link_libraries(lich_core INTERFACE Kokkos::kokkos)
 
 add_executable(lich app/main.cpp)
 target_link_libraries(lich PRIVATE lich_core)
+add_executable(lich_kelvin_helmholtz app/kelvin_helmholtz.cpp)
+target_link_libraries(lich_kelvin_helmholtz PRIVATE lich_core)
 
 if(LICH_BUILD_TESTS)
   enable_testing()
