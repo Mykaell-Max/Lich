@@ -847,6 +847,95 @@ void adaptive_fixed(const std::vector<Input>& inputs,
              <<" v1="<<result(i).v[1]<<" v2="<<result(i).v[2]<<'\n';
 }
 
+// Diagnostic cross-backend replay from exact hexadecimal binary64 inputs.
+// Only the prepared geometry components used by local recovery are supplied;
+// no metric preparation or conserved construction occurs on the replay backend.
+struct CrossInput {
+  gh::Densitized u;
+  gh::Geometry g;
+  sh::GammaLaw eos;
+};
+
+struct CrossOutput {
+  gh::Recovery production;
+  lich::diagnostic::adaptive::Result dd,filter;
+};
+
+Real cross_number(std::istream& stream) {
+  std::string token;
+  require(bool(stream>>token),"cross input number");
+  char* end=nullptr;
+  const double value=std::strtod(token.c_str(),&end);
+  require(end!=token.c_str() && *end=='\0' && std::isfinite(value),
+          "finite hexadecimal cross input number");
+  return value;
+}
+
+void adaptive_cross(const char* input_path,const char* source_label) {
+  std::ifstream stream(input_path);
+  require(bool(stream),"open cross input");
+  constexpr int count=358;
+  Kokkos::View<CrossInput*,lich::MemorySpace> device_in("adaptive_cross_in",count);
+  Kokkos::View<CrossOutput*,lich::MemorySpace> device_out("adaptive_cross_out",count);
+  auto host_in=Kokkos::create_mirror_view(device_in);
+  for (int i=0;i<count;++i) {
+    int id=-1;
+    require(bool(stream>>id) && id==i,"ordered cross input id");
+    CrossInput in{};
+    in.eos.gamma=cross_number(stream);
+    in.g.sqrt_gamma=cross_number(stream);
+    in.g.determinant=in.g.sqrt_gamma*in.g.sqrt_gamma;
+    in.u.D=cross_number(stream);
+    for (int j=0;j<3;++j) in.u.S[j]=cross_number(stream);
+    in.u.tau=cross_number(stream);
+    in.g.metric.alpha=1.0;
+    for (int j=0;j<3;++j)
+      for (int k=0;k<3;++k) in.g.metric.gamma[j][k]=cross_number(stream);
+    for (int j=0;j<3;++j)
+      for (int k=0;k<3;++k) in.g.inverse[j][k]=cross_number(stream);
+    host_in(i)=in;
+  }
+  std::string extra;
+  require(!(stream>>extra),"cross input length");
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::parallel_for("grhd_adaptive_cross",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,count),
+      KOKKOS_LAMBDA(const int i) {
+    const auto in=device_in(i);
+    CrossOutput out{};
+    out.production=gh::recover(in.u,in.g,in.eos);
+    out.dd=lich::diagnostic::adaptive::recover(
+        in.u,in.g,in.eos,
+        lich::diagnostic::adaptive::Strategy::unconditional_dd,false);
+    out.filter=lich::diagnostic::adaptive::recover(
+        in.u,in.g,in.eos,
+        lich::diagnostic::adaptive::Strategy::per_residual,false);
+    device_out(i)=out;
+  });
+  const auto result=Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{},device_out);
+  std::cout<<std::setprecision(17);
+  for (int i=0;i<count;++i) {
+    const auto& x=result(i);
+    std::cout<<"cross_case id="<<i<<" source="<<source_label
+             <<" backend="<<lich::ExecutionSpace::name();
+    const gh::Primitive p[3]{x.production.value,x.dd.candidate.primitive,
+                             x.filter.candidate.primitive};
+    const int status[3]{static_cast<int>(x.production.status),
+                        static_cast<int>(x.dd.candidate.status),
+                        static_cast<int>(x.filter.candidate.status)};
+    const char* names[3]{"prod","dd","filter"};
+    for (int m=0;m<3;++m)
+      std::cout<<' '<<names[m]<<"_status="<<status[m]
+               <<' '<<names[m]<<"_rho="<<p[m].rho
+               <<' '<<names[m]<<"_p="<<p[m].p
+               <<' '<<names[m]<<"_v0="<<p[m].v[0]
+               <<' '<<names[m]<<"_v1="<<p[m].v[1]
+               <<' '<<names[m]<<"_v2="<<p[m].v[2];
+    std::cout<<'\n';
+  }
+}
+
 struct BenchOutput {
   int status, iterations;
   Real pressure;
@@ -1504,20 +1593,27 @@ int main(int argc, char** argv) {
         std::string(argv[1]) == "--adaptive-probe";
     const bool want_adaptive_fixed = argc > 1 &&
         std::string(argv[1]) == "--adaptive-fixed";
+    const bool want_adaptive_cross = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-cross";
     const bool want_adaptive_unit = argc > 1 &&
         std::string(argv[1]) == "--adaptive-unit";
     require(argc == 1 || ((want_dump || want_jacobian || want_stress ||
             want_candidate_study || want_candidate_bench ||
             want_adaptive_study || want_adaptive_bench || want_adaptive_unit) && argc == 2) ||
             ((want_candidate_probe || want_adaptive_probe ||
-              want_adaptive_fixed) && argc == 3),
-            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt|--adaptive-fixed ROOTS.txt]");
+              want_adaptive_fixed) && argc == 3) ||
+            (want_adaptive_cross && argc == 4),
+            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt|--adaptive-fixed ROOTS.txt|--adaptive-cross INPUT.txt SOURCE_LABEL]");
     if (want_jacobian) {
       print_jacobians();
       return 0;
     }
     if (want_adaptive_unit) {
       adaptive_unit();
+      return 0;
+    }
+    if (want_adaptive_cross) {
+      adaptive_cross(argv[2],argv[3]);
       return 0;
     }
     if (want_adaptive_study || want_adaptive_bench || want_adaptive_probe ||
