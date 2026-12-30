@@ -228,32 +228,19 @@ class Solver {
 
   // Point primitives at cell centres, x fastest.
   Failure load(const std::vector<Primitive>& initial) {
-    loaded_ = false;
-    const Failure configuration = check_configuration();
-    if (configuration.status != Status::ok) return configuration;
-    if (initial.size() != static_cast<std::size_t>(nx_) * ny_ * nz_)
-      return {Status::invalid_configuration};
-    allocate();
-    auto host = Kokkos::create_mirror_view(cells_);
-    for (int k = 0; k < nz_; ++k) for (int j = 0; j < ny_; ++j)
-      for (int i = 0; i < nx_; ++i) {
-        const auto g = grhd::prepare(metric_(x0_ + (i + 0.5) * dx_,
-                                             y0_ + (j + 0.5) * dy_,
-                                             z0_ + (k + 0.5) * dz_));
-        if (g.status != grhd::Status::ok)
-          return {Status::invalid_initial_state, g.status, srhd::Status::ok,
-                  0, -1, i, j, k};
-        const auto u = grhd::to_conserved(
-            initial[(static_cast<std::size_t>(k) * ny_ + j) * nx_ + i],
-            g.value, eos_);
-        if (u.status != grhd::Status::ok)
-          return {Status::invalid_initial_state, u.status, srhd::Status::ok,
-                  0, -1, i, j, k};
-        host(k, j, i) = u.value;
-      }
-    Kokkos::deep_copy(cells_, host);
-    loaded_ = true;
-    return {};
+    const GammaLaw eos = eos_;
+    return load_states(initial, [eos](const Primitive& p, const Geometry& g) {
+      return grhd::to_conserved(p, g, eos);
+    });
+  }
+
+  // Cell averages of the densitized state, x fastest. Each must be recoverable
+  // with the cell-centre metric.
+  Failure load_averages(const std::vector<Densitized>& initial) {
+    const GammaLaw eos = eos_;
+    return load_states(initial, [eos](const Densitized& u, const Geometry& g) {
+      return grhd::Result<Densitized>{grhd::recover(u, g, eos).status, u};
+    });
   }
 
   std::vector<Densitized> cells() const {
@@ -537,6 +524,35 @@ class Solver {
   }
 
  private:
+  template <typename State, typename Convert>
+  Failure load_states(const std::vector<State>& initial, Convert convert) {
+    loaded_ = false;
+    const Failure configuration = check_configuration();
+    if (configuration.status != Status::ok) return configuration;
+    if (initial.size() != static_cast<std::size_t>(nx_) * ny_ * nz_)
+      return {Status::invalid_configuration};
+    allocate();
+    auto host = Kokkos::create_mirror_view(cells_);
+    for (int k = 0; k < nz_; ++k) for (int j = 0; j < ny_; ++j)
+      for (int i = 0; i < nx_; ++i) {
+        const auto g = grhd::prepare(metric_(x0_ + (i + 0.5) * dx_,
+                                             y0_ + (j + 0.5) * dy_,
+                                             z0_ + (k + 0.5) * dz_));
+        if (g.status != grhd::Status::ok)
+          return {Status::invalid_initial_state, g.status, srhd::Status::ok,
+                  0, -1, i, j, k};
+        const grhd::Result<Densitized> u = convert(
+            initial[(static_cast<std::size_t>(k) * ny_ + j) * nx_ + i], g.value);
+        if (u.status != grhd::Status::ok)
+          return {Status::invalid_initial_state, u.status, srhd::Status::ok,
+                  0, -1, i, j, k};
+        host(k, j, i) = u.value;
+      }
+    Kokkos::deep_copy(cells_, host);
+    loaded_ = true;
+    return {};
+  }
+
   void allocate() {
     const int gx = nx_ + 2, gy = ny_ + 2, gz = nz_ + 2;
     cells_ = CellView("grhd_cells", nz_, ny_, nx_);
