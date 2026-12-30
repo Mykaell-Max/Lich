@@ -4,6 +4,7 @@
 // No production source, fixture or acceptance threshold is modified here.
 #include <lich/grhd.hpp>
 #include "grhd_adaptive_recovery.hpp"
+#include "grhd_recovery_forms.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -24,6 +25,7 @@ using lich::Real;
 namespace gh = lich::grhd;
 namespace sh = lich::srhd;
 namespace ad = lich::diagnostic::adaptive;
+namespace fm = lich::diagnostic::forms;
 
 constexpr int fixture_count = 358;
 // Trace order; diagnose_grhd_joint_feasibility.cpp uses the same order:
@@ -266,6 +268,105 @@ void recover(const char* input_path, const char* output_path) {
             << " input=" << input_path << " rejected=" << rejected << '\n';
 }
 
+constexpr int form_count = 6;
+const char* const form_names[form_count]{"tau_inv", "tau_cov", "master_inv",
+                                         "master_cov", "rhoeos_inv",
+                                         "rhoeos_cov"};
+
+struct Forms { gh::Result<gh::Primitive> r[form_count]; };
+
+std::vector<Forms> run_forms(const std::vector<Stored>& rows) {
+  const int count = static_cast<int>(rows.size());
+  Kokkos::View<Stored*, lich::MemorySpace> device_in("forms_in", count);
+  Kokkos::View<Forms*, lich::MemorySpace> device_out("forms_out", count);
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  for (int i = 0; i < count; ++i) host_in(i) = rows[i];
+  Kokkos::deep_copy(device_in, host_in);
+  Kokkos::parallel_for("recovery_forms",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0, count),
+      KOKKOS_LAMBDA(const int i) {
+    const Stored in = device_in(i);
+    Forms out{};
+    for (int n = 0; n < form_count; ++n)
+      out.r[n] = fm::recover(in.u, in.g, in.eos, static_cast<fm::Form>(n/2),
+                             static_cast<fm::Contraction>(n%2));
+    device_out(i) = out;
+  });
+  Kokkos::fence();
+  const auto result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                                        device_out);
+  std::vector<Forms> out(rows.size());
+  for (int i = 0; i < count; ++i) out[i] = result(i);
+  return out;
+}
+
+// Warm states with hand-derived primitives, plus one nondiagonal round trip.
+void test_forms() {
+  std::vector<Stored> rows;
+  std::vector<gh::Primitive> expected;
+  const auto add = [&](const double (&gamma)[3][3], double adiabatic,
+                       const gh::Primitive& p) {
+    gh::MetricPoint metric{};
+    metric.alpha = 1.0;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) metric.gamma[i][j] = gamma[i][j];
+    const auto geometry = gh::prepare(metric);
+    require(geometry.status == gh::Status::ok, "form test geometry");
+    Stored in{};
+    in.g = geometry.value;
+    in.eos.gamma = adiabatic;
+    const auto state = gh::to_conserved(p, in.g, in.eos);
+    require(state.status == gh::Status::ok, "form test state");
+    in.u = state.value;
+    rows.push_back(in);
+    expected.push_back(p);
+  };
+  const double flat[3][3]{{1.0,0.0,0.0},{0.0,1.0,0.0},{0.0,0.0,1.0}};
+  const double diagonal[3][3]{{4.0,0.0,0.0},{0.0,1.0,0.0},{0.0,0.0,1.0}};
+  const double full[3][3]{{2.0,0.5,0.1},{0.5,1.5,0.25},{0.1,0.25,1.0}};
+  add(flat, 1.5, {1.0, {0.0,0.0,0.0}, 0.5});
+  add(diagonal, 2.0, {1.0, {0.25,0.0,0.0}, 1.0});
+  add(full, 5.0/3.0, {0.7, {0.3,-0.2,0.4}, 0.2});
+  // Static Gamma=3/2: D=tau=1. diag(4,1,1): v^2=1/4, H=4, S_0=sg*H*g00*v^0=8.
+  rows[0].u = {1.0, {0.0,0.0,0.0}, 1.0};
+  require(std::abs(rows[1].u.S[0]-8.0) <= 1e-14, "analytic momentum");
+  const auto result = run_forms(rows);
+  for (std::size_t i = 0; i < rows.size(); ++i)
+    for (int n = 0; n < form_count; ++n) {
+      const auto& r = result[i].r[n];
+      require(r.status == gh::Status::ok, "form test status");
+      double error = std::max(std::abs(r.value.rho-expected[i].rho),
+                              std::abs(r.value.p-expected[i].p));
+      for (int j = 0; j < 3; ++j)
+        error = std::max(error, std::abs(r.value.v[j]-expected[i].v[j]));
+      require(error <= 1e-13, form_names[n]);
+    }
+  std::cout << "M7 forms self_test=PASS backend="
+            << lich::ExecutionSpace::name() << '\n';
+}
+
+void forms(const char* input_path, const char* output_path) {
+  test_forms();
+  const auto result = run_forms(read_inputs(input_path));
+  std::ofstream stream(output_path);
+  require(bool(stream), "open form output");
+  int rejected = 0;
+  for (int i = 0; i < fixture_count; ++i)
+    for (int n = 0; n < form_count; ++n) {
+      const auto& r = result[i].r[n];
+      if (r.status != gh::Status::ok) {
+        ++rejected;
+        std::cout << "M7 forms rejected id=" << i << " form=" << form_names[n]
+                  << " status=" << static_cast<int>(r.status) << '\n';
+        continue;
+      }
+      write_primitive(stream, i, form_names[n], r.value);
+    }
+  require(bool(stream), "write forms");
+  std::cout << "M7 forms backend=" << lich::ExecutionSpace::name()
+            << " input=" << input_path << " rejected=" << rejected << '\n';
+}
+
 void write_trace(std::ostream& stream, const Candidate& c, const char* space,
                  const Trace& trace) {
   const auto bits = [&stream](double x) {
@@ -331,9 +432,10 @@ int main(int argc, char** argv) {
   try {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "recover" && argc == 4) recover(argv[2], argv[3]);
+    else if (mode == "forms" && argc == 4) forms(argv[2], argv[3]);
     else if (mode == "trace" && argc == 5) trace(argv[2], argv[3], argv[4]);
     else throw std::runtime_error(
-        "usage: recover INPUT OUTPUT | trace INPUT CANDIDATES OUTPUT");
+        "usage: recover INPUT OUTPUT | forms INPUT OUTPUT | trace INPUT CANDIDATES OUTPUT");
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "M7 joint fp64 ERROR: " << error.what() << '\n';

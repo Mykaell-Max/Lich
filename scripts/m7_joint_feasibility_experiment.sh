@@ -69,4 +69,4 @@ grep -E '^(CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS:|CMAKE_CXX_FLAGS_RELEASE:)' \
 printf 'REPORT_SHA256\n'
 sha256sum "$out"/*.txt "$out"/*.csv
 test -z "$(git status --porcelain)"
-printf 'GIT_STATUS=CLEAN REVISION=%s STAGE_A=BLOCKED STAGE_B=UNAUTHORIZED\n' "$revision"
+printf 'GIT_STATUS=CLEAN REVISION=%s\n' "$revision"

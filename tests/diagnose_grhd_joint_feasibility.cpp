@@ -478,6 +478,9 @@ void encode_sequence(const Primitive& c, const Stored& in, int variant,
   t[5] = largest;
 }
 
+struct Scaling { double r12, r31; };
+Scaling scaling(const State& s, const Bracket& b);
+
 // ---------------------------------------------------------------------------
 // Self-tests with independently known results
 // ---------------------------------------------------------------------------
@@ -556,6 +559,12 @@ void self_test() {
           curved.eos_verdict == Verdict::pass &&
           sgn(curved.component[1].hi) == 0 &&
           sgn(curved.component[2].hi) == 0, "moving metric tuple");
+  // The two scalings obey z^2/epsilon=Gamma(Gamma-1)Mach^2/[h(1-c_s^2)]:
+  // here z^2=1/3, epsilon=1, h=3 and c_s^2=2/3.
+  const Scaling model = scaling(m, {std::nextafter(1.0, 0.0), 1.0});
+  const double unit = std::numeric_limits<double>::epsilon();
+  require(std::fabs(model.r12/unit-4.0/3.0) < 1e-12 &&
+          std::fabs(model.r31/unit-7.0/6.0) < 1e-12, "error scalings");
   const Range two = sqrt_range(Rational(2));
   require(two.lo*two.lo < 2 && two.hi*two.hi > 2, "directed square root");
   double native[eos_fields], soft[eos_fields];
@@ -1191,6 +1200,194 @@ void audit(const char* source, const char* input, const char* brackets,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recovery-form comparison (D054): certified errors against published scalings
+// ---------------------------------------------------------------------------
+
+struct Worst {
+  double value{};
+  int id{-1};
+  void take(double x, int i) {
+    if (id < 0 || x > value) { value = x; id = i; }
+  }
+};
+
+std::ostream& operator<<(std::ostream& stream, const Worst& w) {
+  return stream << w.value << '@' << w.id;
+}
+
+struct FormTally {
+  int n{}, root{}, eos{}, encode{}, fp_eos[4]{}, fp_encode[4]{};
+  int frozen{}, certified{}, inconclusive{};
+  Worst root_error, eos_error, encode_error, mass_error;
+  Worst root_r12, eos_r12, root_r31, eos_r31;
+  std::string root_failures, eos_failures, gate_failures;
+};
+
+// eps*(1+z^2/epsilon) [arXiv:2005.01821, section IV.B] and eps*(1+Mach^2)
+// [arXiv:2012.11130, equations (19)-(20)] at the certified root.
+Scaling scaling(const State& s, const Bracket& b) {
+  const Rational Q = s.E+exact(b.lower);
+  const double z2 = nearest(Rational(s.M/(Q*Q-s.M)));
+  const double rho = rounded_reference(s, b.lower).rho;
+  const double gamma = nearest(s.gamma);
+  const double epsilon = b.lower/((gamma-1.0)*rho);
+  const double h = 1.0+gamma*epsilon;
+  const double cs2 = gamma*b.lower/(rho*h);
+  const double eps = std::numeric_limits<double>::epsilon();
+  return {eps*(1.0+z2/epsilon), eps*(1.0+z2*(1.0-cs2)/cs2)};
+}
+
+void compare_forms(const char* source, const char* input, const char* brackets,
+                   const char* cpu, const char* cuda, const char* path) {
+  const auto stored = read_inputs(input);
+  std::vector<State> states;
+  for (const Stored& in : stored) states.push_back(prepare(in));
+  const auto roots = read_brackets(brackets, states);
+  const auto a = read_trace(cpu), b = read_trace(cuda);
+  require(!a.empty() && a.size() == b.size() && a.size()%2 == 0, "trace lengths");
+  std::vector<Scaling> models;
+  int above_r12 = 0, above_r31 = 0;
+  std::string ids;
+  for (int i = 0; i < fixture_count; ++i) {
+    models.push_back(scaling(states[i], roots[i]));
+    above_r31 += models[i].r31 > root_limit;
+    if (models[i].r12 > root_limit) {
+      ++above_r12;
+      ids += ' '+std::to_string(i);
+    }
+  }
+  std::cout << std::setprecision(4)
+            << "M7 forms source=" << source
+            << " model_above_1e-10: r12=" << above_r12 << " r31=" << above_r31
+            << " r12_ids=" << (ids.empty() ? " none" : ids) << '\n';
+
+  std::ofstream csv(path);
+  require(bool(csv), "open form comparison output");
+  csv << std::setprecision(17)
+      << "id,label,model_r12,model_r31,physical,root_hi,root,math_eos_hi,"
+         "math_eos,math_encode_hi,math_encode,D_error_hi,fp_eos_cpu_host,"
+         "fp_eos_openmp,fp_eos_cuda_host,fp_eos_cuda,fp_encode_all,"
+         "joint_frozen,joint_certified\n";
+  std::map<std::string, FormTally> tallies[2];
+  std::map<std::string, std::map<int, Primitive>> by_label;
+  for (std::size_t n = 0; n < a.size(); n += 2) {
+    const Row* rows[4]{&a[n], &a[n+1], &b[n], &b[n+1]};
+    const int id = rows[0]->id;
+    require(id >= 0 && id < fixture_count, "trace fixture id");
+    for (int e = 0; e < 4; ++e)
+      require(rows[e]->id == id && rows[e]->label == rows[0]->label &&
+              rows[e]->space == (e%2 == 0 ? "host" : "exec") &&
+              same_primitive(rows[e]->p, rows[0]->p),
+              "identical tuple in every evaluator");
+    const std::string& label = rows[0]->label;
+    if (label.rfind("witness_", 0) == 0) continue;
+    const Primitive& c = rows[0]->p;
+    require(by_label[label].emplace(id, c).second, "unique candidate label");
+    const double limit = encode_limit(id);
+    const Certified math = certify(c, states[id], roots[id], limit);
+    require(math.physical, "exactly physical recovered tuple");
+    const double root_hi = rounded(math.root.hi, MPFR_RNDU);
+    const double eos_hi = rounded(math.eos.hi, MPFR_RNDU);
+    const double encode_hi = rounded(math.encode.hi, MPFR_RNDU);
+    const double mass_hi = rounded(math.component[0].hi, MPFR_RNDU);
+    FormTally& t = tallies[id < 262 ? 0 : 1][label];
+    ++t.n;
+    const bool root = math.root_verdict == Verdict::pass;
+    const bool eos = math.eos_verdict == Verdict::pass;
+    const bool encode = math.encode_verdict == Verdict::pass;
+    t.root += root;
+    t.eos += eos;
+    t.encode += encode;
+    t.inconclusive += math.root_verdict == Verdict::inconclusive ||
+                      math.eos_verdict == Verdict::inconclusive ||
+                      math.encode_verdict == Verdict::inconclusive;
+    bool gate = true, fp_encode = true;
+    for (int e = 0; e < 4; ++e) {
+      const bool eos_pass = rows[e]->t[27] <= eos_limit;
+      const bool encode_pass = rows[e]->t[34] == 0.0 && rows[e]->t[33] <= limit;
+      t.fp_eos[e] += eos_pass;
+      t.fp_encode[e] += encode_pass;
+      gate = gate && eos_pass;
+      fp_encode = fp_encode && encode_pass;
+    }
+    t.frozen += root && gate && fp_encode;
+    t.certified += root && eos && encode;
+    t.root_error.take(root_hi, id);
+    t.eos_error.take(eos_hi, id);
+    t.encode_error.take(encode_hi, id);
+    t.mass_error.take(mass_hi, id);
+    t.root_r12.take(root_hi/models[id].r12, id);
+    t.eos_r12.take(eos_hi/models[id].r12, id);
+    t.root_r31.take(root_hi/models[id].r31, id);
+    t.eos_r31.take(eos_hi/models[id].r31, id);
+    if (!root) t.root_failures += ' '+std::to_string(id);
+    if (!eos) t.eos_failures += ' '+std::to_string(id);
+    if (!gate) t.gate_failures += ' '+std::to_string(id);
+    csv << id << ',' << label << ',' << models[id].r12 << ',' << models[id].r31
+        << ',' << math.physical << ',' << root_hi << ','
+        << name(math.root_verdict) << ',' << eos_hi << ','
+        << name(math.eos_verdict) << ',' << encode_hi << ','
+        << name(math.encode_verdict) << ',' << mass_hi;
+    for (const Row* row : rows) csv << ',' << row->t[27];
+    csv << ',' << fp_encode << ',' << (root && gate && fp_encode) << ','
+        << (root && eos && encode) << '\n';
+  }
+  csv.flush();
+  require(bool(csv), "write form comparison output");
+
+  const char* groups[2]{"original262", "adversarial96"};
+  for (int g = 0; g < 2; ++g)
+    for (const auto& [label, t] : tallies[g]) {
+      const std::string head = std::string("M7 forms source=")+source+
+          " group="+groups[g]+" form="+label;
+      std::cout << head << " n=" << t.n << " root=" << t.root
+                << " math_eos=" << t.eos << " math_encode=" << t.encode
+                << " inconclusive=" << t.inconclusive << " fp_eos=";
+      for (int e = 0; e < 4; ++e) std::cout << (e ? "/" : "") << t.fp_eos[e];
+      std::cout << " fp_encode=";
+      for (int e = 0; e < 4; ++e) std::cout << (e ? "/" : "") << t.fp_encode[e];
+      std::cout << " joint_frozen=" << t.frozen
+                << " joint_certified=" << t.certified
+                << " max_root=" << t.root_error << " max_eos=" << t.eos_error
+                << " max_encode=" << t.encode_error
+                << " max_D=" << t.mass_error
+                << " root/r12=" << t.root_r12 << " eos/r12=" << t.eos_r12
+                << " root/r31=" << t.root_r31 << " eos/r31=" << t.eos_r31
+                << '\n';
+      if (!t.root_failures.empty())
+        std::cout << head << " root_failures=" << t.root_failures << '\n';
+      if (!t.eos_failures.empty())
+        std::cout << head << " math_eos_failures=" << t.eos_failures << '\n';
+      if (!t.gate_failures.empty())
+        std::cout << head << " fp_eos_failures=" << t.gate_failures << '\n';
+    }
+  for (const auto& [label, values] : by_label) {
+    const std::string suffix = "_OpenMP";
+    if (label.size() <= suffix.size() ||
+        label.compare(label.size()-suffix.size(), suffix.size(), suffix) != 0)
+      continue;
+    const std::string form = label.substr(0, label.size()-suffix.size());
+    const auto other = by_label.find(form+"_Cuda");
+    if (other == by_label.end()) continue;
+    int both = 0, identical = 0;
+    Worst pressure, density;
+    for (const auto& [id, x] : values) {
+      const auto y = other->second.find(id);
+      if (y == other->second.end()) continue;
+      ++both;
+      identical += same_primitive(x, y->second);
+      pressure.take(std::fabs(x.p-y->second.p)/std::max(x.p, y->second.p), id);
+      density.take(std::fabs(x.rho-y->second.rho)/
+                   std::max(x.rho, y->second.rho), id);
+    }
+    std::cout << "M7 forms source=" << source << " backends form=" << form
+              << " common=" << both << " bit_identical=" << identical
+              << " max_relative_p=" << pressure
+              << " max_relative_rho=" << density << '\n';
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1206,9 +1403,12 @@ int main(int argc, char** argv) {
       generate(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } else if (mode == "audit" && argc == 9) {
       audit(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
+    } else if (mode == "forms" && argc == 8) {
+      compare_forms(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } else {
       throw std::runtime_error(
-          "usage: self-test | generate INPUT BRACKETS CPU_RECOVERED "
+          "usage: self-test | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "
+          "CSV | generate INPUT BRACKETS CPU_RECOVERED "
           "CUDA_RECOVERED CANDIDATES SEARCH_CSV | audit SOURCE INPUT BRACKETS "
           "CPU_TRACE CUDA_TRACE CANDIDATE_CSV FIXTURE_CSV");
     }
