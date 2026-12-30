@@ -2,6 +2,7 @@
 // production and test-only methods, and isolated recovery-kernel timing.
 #include <lich/grhd.hpp>
 #include "grhd_adaptive_recovery.hpp"
+#include "grhd_recovery_ablation.hpp"
 #include "grhd_recovery_forms.hpp"
 
 #include <Kokkos_Core.hpp>
@@ -24,9 +25,11 @@ namespace gh = lich::grhd;
 namespace sh = lich::srhd;
 namespace ad = lich::diagnostic::adaptive;
 namespace fm = lich::diagnostic::forms;
+namespace ab = lich::diagnostic::ablation;
 
 constexpr int stratum_size = 2048;
-constexpr std::uint64_t sample_seed = 0x4c696368204d3755ull;
+constexpr std::uint64_t sample_seed = 0x4c696368204d3755ull;  // D055
+constexpr std::uint64_t fresh_seed = 0x4c696368204d3756ull;   // D056
 
 struct Stored {
   gh::Densitized u;
@@ -39,9 +42,13 @@ using PrimitiveView = Kokkos::View<gh::Primitive*, lich::MemorySpace>;
 using StatusView = Kokkos::View<int*, lich::MemorySpace>;
 
 enum Method : int { production, dd, tau_inv, tau_cov, master_inv, master_cov,
-                    method_count };
+                    replica, unscaled, exact_sum, regrouped, regrouped_unscaled,
+                    lost_tau, method_count };
 const char* const method_names[method_count]{"prod", "dd", "tau_inv", "tau_cov",
-                                             "master_inv", "master_cov"};
+                                             "master_inv", "master_cov",
+                                             "replica", "unscaled", "exact_sum",
+                                             "regrouped", "regrouped_unscaled",
+                                             "lost_tau"};
 
 void require(bool yes, const char* message) {
   if (!yes) throw std::runtime_error(message);
@@ -81,8 +88,8 @@ std::vector<Stored> read_inputs(const char* path) {
   return rows;
 }
 
-void sample(const char* path) {
-  std::mt19937_64 random(sample_seed);
+void sample(const char* path, std::uint64_t seed) {
+  std::mt19937_64 random(seed);
   const auto uniform = [&random](double low, double high) {
     const double unit = static_cast<double>(random() >> 11)*0x1p-53;
     return low+(high-low)*unit;
@@ -138,7 +145,7 @@ void sample(const char* path) {
   stream.flush();
   require(bool(stream), "write sample");
   std::cout << "M7 heldout sample states=" << 2*stratum_size << " seed=0x"
-            << std::hex << sample_seed << std::dec << '\n';
+            << std::hex << seed << std::dec << '\n';
 }
 
 template <int M>
@@ -158,6 +165,11 @@ struct RecoverKernel {
                                  ad::Strategy::unconditional_dd, false);
       out(i) = r.candidate.primitive;
       status(i) = static_cast<int>(r.candidate.status);
+    } else if constexpr (M >= replica) {
+      constexpr auto variant = static_cast<ab::Variant>(M-replica);
+      const auto r = ab::recover<variant>(s.u, s.g, s.eos);
+      out(i) = r.value;
+      status(i) = static_cast<int>(r.status);
     } else {
       constexpr auto form = M == tau_inv || M == tau_cov ? fm::Form::tau
                                                        : fm::Form::master;
@@ -227,6 +239,23 @@ void recover(const char* input, const char* output) {
   require(bool(stream), "write recovery output");
 }
 
+void ablate(const char* input, const char* output) {
+  const auto rows = read_inputs(input);
+  const InputView in = upload(rows, rows.size());
+  std::ofstream stream(output);
+  require(bool(stream), "open ablation output");
+  recover_one<production>(in, stream);
+  recover_one<tau_inv>(in, stream);
+  recover_one<replica>(in, stream);
+  recover_one<unscaled>(in, stream);
+  recover_one<exact_sum>(in, stream);
+  recover_one<regrouped>(in, stream);
+  recover_one<regrouped_unscaled>(in, stream);
+  recover_one<lost_tau>(in, stream);
+  stream.flush();
+  require(bool(stream), "write ablation output");
+}
+
 template <int M>
 double measure(const InputView& in, const PrimitiveView& out,
                const StatusView& status, int launches) {
@@ -239,11 +268,12 @@ double measure(const InputView& in, const PrimitiveView& out,
   return static_cast<double>(in.extent(0))*launches/timer.seconds()*1e-6;
 }
 
-void bench(const char* input) {
+// The first selected method is the reference.
+void bench(const char* input, const std::vector<int>& selected) {
   const auto rows = read_inputs(input);
   require(rows.size() == 358, "original stored states for timing");
-  constexpr int trials = 5, timed = 4;
-  const int selected[timed]{production, tau_inv, tau_cov, dd};
+  constexpr int trials = 5;
+  const int timed = static_cast<int>(selected.size());
   const char* groups[2]{"ordinary", "difficult"};
   for (int group = 0; group < 2; ++group) {
     const std::vector<Stored> states(
@@ -261,9 +291,12 @@ void bench(const char* input) {
           return measure<tau_inv>(in, out, status, launches);
         if (method == tau_cov)
           return measure<tau_cov>(in, out, status, launches);
+        if (method == regrouped)
+          return measure<regrouped>(in, out, status, launches);
+        require(method == dd, "timed method");
         return measure<dd>(in, out, status, launches);
       };
-      std::vector<double> rate[timed];
+      std::vector<std::vector<double>> rate(timed);
       for (int m = 0; m < timed; ++m) {
         run(selected[m]);  // warm-up; also check that every state is accepted
         const auto code = Kokkos::create_mirror_view_and_copy(
@@ -299,11 +332,18 @@ int main(int argc, char** argv) {
   Kokkos::ScopeGuard guard(argc, argv);
   try {
     const std::string mode = argc > 1 ? argv[1] : "";
-    if (mode == "sample" && argc == 3) sample(argv[2]);
+    if (mode == "sample" && argc == 3) sample(argv[2], sample_seed);
+    else if (mode == "sample-fresh" && argc == 3) sample(argv[2], fresh_seed);
+    else if (mode == "ablate" && argc == 4) ablate(argv[2], argv[3]);
     else if (mode == "recover" && argc == 4) recover(argv[2], argv[3]);
-    else if (mode == "bench" && argc == 3) bench(argv[2]);
+    else if (mode == "bench" && argc == 3)
+      bench(argv[2], {production, tau_inv, tau_cov, dd});
+    else if (mode == "bench-ablation" && argc == 3)
+      bench(argv[2], {production, tau_inv, regrouped});
     else throw std::runtime_error(
-        "usage: sample OUTPUT | recover INPUT OUTPUT | bench ORIGINAL_INPUT");
+        "usage: sample OUTPUT | sample-fresh OUTPUT | recover INPUT OUTPUT | "
+        "ablate INPUT OUTPUT | bench ORIGINAL_INPUT | "
+        "bench-ablation ORIGINAL_INPUT");
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "M7 heldout ERROR: " << error.what() << '\n';

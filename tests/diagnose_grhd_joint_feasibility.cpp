@@ -480,7 +480,7 @@ void encode_sequence(const Primitive& c, const Stored& in, int variant,
 
 struct Scaling { double r12, r31; };
 Scaling scaling(const State& s, const Bracket& b);
-struct Prediction { double z, r12, literature, condition; };
+struct Prediction { double z, r12, literature, condition, energy; };
 bool find_bracket(const State& s, Bracket& b);
 Prediction predict_error(const State& s, const Bracket& b);
 double binomial_tail(int n, int successes);
@@ -575,6 +575,9 @@ void self_test() {
   // At rest p=(Gamma-1)tau/sqrt(gamma), so the condition number is 1+1.
   require(std::fabs(predict_error(s, b).condition/unit-2.0) < 1e-12,
           "static condition number");
+  // Adding |F_tau|E/(p F_p)=(1/3)*2/((1/2)*(2/3))=2 for a rounded energy sum.
+  require(std::fabs(predict_error(s, b).energy/unit-4.0) < 1e-12,
+          "static energy-sum predictor");
   Bracket searched{};
   require(find_bracket(s, searched) && bits(searched.lower) == bits(b.lower) &&
           bits(searched.upper) == bits(b.upper), "static root bracket");
@@ -1503,6 +1506,7 @@ Prediction predict_error(const State& s, const Bracket& b) {
   const Rational change = magnitude(by_D)*s.D+magnitude(by_tau)*magnitude(tau)+
                           magnitude(by_M)*(2*momentum+geometry);
   out.condition = eps*nearest(Rational(1+change/(p*by_p)));
+  out.energy = eps*nearest(Rational(1+(change+magnitude(by_tau)*s.E)/(p*by_p)));
   return out;
 }
 
@@ -1762,6 +1766,155 @@ void validate_heldout(const char* input, const char* predictions,
             << only_production << " mcnemar_p=" << p_value << '\n';
 }
 
+// ---------------------------------------------------------------------------
+// Cause of avoidable production error (D056)
+// ---------------------------------------------------------------------------
+
+void find_cause(const char* sample, const char* input, const char* openmp,
+                const char* cuda, const char* path) {
+  const std::vector<std::string> methods{"prod", "tau_inv", "replica", "unscaled",
+      "exact_sum", "regrouped", "regrouped_unscaled", "lost_tau"};
+  constexpr int production = 0, replica = 2, regrouped = 5, lost_tau = 7;
+  const int method_count = static_cast<int>(methods.size());
+  const auto stored = read_inputs(input, heldout_count);
+  std::vector<std::map<int, Primitive>> recovered(2*method_count);
+  const char* paths[2]{openmp, cuda};
+  const char* suffix[2]{"_OpenMP", "_Cuda"};
+  for (int e = 0; e < 2; ++e)
+    for (const Labelled& row : read_candidates(paths[e], heldout_count)) {
+      int found = -1;
+      for (int m = 0; m < method_count; ++m)
+        if (row.label == methods[m]+suffix[e]) found = m;
+      require(found >= 0, "ablation label "+row.label);
+      require(recovered[2*found+e].emplace(row.id, row.p).second,
+              "unique ablation row");
+    }
+
+  bool valid = true;
+  for (int e = 0; e < 2; ++e) {
+    const auto& a = recovered[2*production+e];
+    const auto& b = recovered[2*replica+e];
+    int identical = 0;
+    for (const auto& [id, p] : a) {
+      const auto other = b.find(id);
+      identical += other != b.end() && same_primitive(p, other->second);
+    }
+    const bool same = !a.empty() && a.size() == b.size() &&
+                      identical == static_cast<int>(a.size());
+    valid = valid && same;
+    std::cout << "M7 cause sample=" << sample << " replica" << suffix[e]
+              << " bit_identical=" << identical << '/' << a.size()
+              << " verdict=" << (same ? "VALID" : "INVALID") << '\n';
+  }
+
+  std::vector<int> usable(heldout_count, 0);
+  std::vector<Prediction> models(heldout_count);
+  std::vector<std::vector<Score>> scores(heldout_count,
+                                         std::vector<Score>(method_count));
+  std::vector<std::string> errors(heldout_count);
+  const bool thread_safe = mpfr_buildopt_tls_p() != 0;
+#pragma omp parallel for schedule(dynamic, 16) if(thread_safe)
+  for (int i = 0; i < heldout_count; ++i) {
+    try {
+      const State s = prepare(stored[i]);
+      Bracket root{};
+      if (!find_bracket(s, root)) continue;
+      models[i] = predict_error(s, root);
+      usable[i] = 1;
+      for (int m = 0; m < method_count; ++m) {
+        Score both[2];
+        for (int e = 0; e < 2; ++e) {
+          const auto row = recovered[2*m+e].find(i);
+          if (row != recovered[2*m+e].end())
+            both[e] = score(row->second, s, root);
+        }
+        Score& out = scores[i][m];
+        out.returned = both[0].returned && both[1].returned;
+        out.pass = both[0].pass && both[1].pass;
+        out.inconclusive = both[0].inconclusive || both[1].inconclusive;
+        out.error = std::max(both[0].error, both[1].error);
+      }
+    } catch (const std::exception& error) {
+      errors[i] = error.what();
+    }
+  }
+
+  std::ofstream csv(path);
+  require(bool(csv), "open cause output");
+  csv << std::setprecision(17) << "id,stratum,z,cond,energy";
+  for (const auto& m : methods) csv << ',' << m << "_error," << m << "_pass";
+  csv << '\n';
+  int states = 0, safe = 0, avoidable = 0, exposed = 0;
+  int exceed = 0, not_returned = 0;
+  Worst production_ratio;
+  std::vector<int> pass(method_count), safe_fail(method_count);
+  std::vector<int> cured(method_count), exposed_fail(method_count);
+  std::vector<int> returned(method_count), inconclusive(method_count);
+  std::vector<Worst> by_condition(method_count), by_energy(method_count);
+  for (int i = 0; i < heldout_count; ++i) {
+    require(errors[i].empty(), "ablation state "+std::to_string(i)+": "+errors[i]);
+    if (!usable[i]) continue;
+    ++states;
+    const Prediction& model = models[i];
+    const Score& p = scores[i][production];
+    const bool is_safe = model.condition <= 1e-10;
+    const bool is_avoidable = is_safe && !p.pass;
+    const bool is_exposed = is_safe && model.energy > 1e-8;
+    safe += is_safe;
+    avoidable += is_avoidable;
+    exposed += is_exposed;
+    not_returned += !p.returned;
+    if (p.returned) production_ratio.take(p.error/model.energy, i);
+    exceed += p.returned && p.error > heldout_factor*model.energy;
+    csv << i << ',' << (i < heldout_stratum ? 'A' : 'B') << ',' << model.z << ','
+        << model.condition << ',' << model.energy;
+    for (int m = 0; m < method_count; ++m) {
+      const Score& x = scores[i][m];
+      pass[m] += x.pass;
+      returned[m] += x.returned;
+      inconclusive[m] += x.inconclusive;
+      safe_fail[m] += is_safe && !x.pass;
+      cured[m] += is_avoidable && x.pass;
+      exposed_fail[m] += is_exposed && !x.pass;
+      by_condition[m].take(x.error/model.condition, i);
+      by_energy[m].take(x.error/model.energy, i);
+      csv << ',' << x.error << ',' << x.pass;
+    }
+    csv << '\n';
+  }
+  csv.flush();
+  require(bool(csv), "write cause output");
+
+  std::cout << std::setprecision(4) << "M7 cause sample=" << sample
+            << " states=" << states << " cond_at_most_1e-10=" << safe
+            << " avoidable_failures=" << avoidable
+            << " exposed_energy_above_1e-8=" << exposed << '\n';
+  for (int m = 0; m < method_count; ++m)
+    std::cout << "M7 cause sample=" << sample << " method=" << methods[m]
+              << " returned=" << returned[m] << " pass=" << pass[m]
+              << " inconclusive=" << inconclusive[m]
+              << " fail_when_cond_safe=" << safe_fail[m] << '/' << safe
+              << " passes_avoidable=" << cured[m] << '/' << avoidable
+              << " fails_exposed=" << exposed_fail[m] << '/' << exposed
+              << " max_error/cond=" << by_condition[m]
+              << " max_error/energy=" << by_energy[m] << '\n';
+  const auto verdict = [valid](bool evaluable, bool supported) {
+    return !valid ? "INVALID_REPLICA" : !evaluable ? "NOT_EVALUABLE" :
+           supported ? "SUPPORTED" : "REJECTED";
+  };
+  std::cout << "M7 cause sample=" << sample << " K1 verdict="
+            << verdict(states > 0, exceed == 0 && not_returned == 0)
+            << " exceed_100x=" << exceed << " not_returned=" << not_returned
+            << " max_error/energy=" << production_ratio << '\n'
+            << "M7 cause sample=" << sample << " K2 verdict="
+            << verdict(avoidable > 0, 100*cured[regrouped] >= 99*avoidable)
+            << " regrouped_passes=" << cured[regrouped] << '/' << avoidable << '\n'
+            << "M7 cause sample=" << sample << " K3 verdict="
+            << verdict(exposed > 0, 100*exposed_fail[lost_tau] >= 80*exposed)
+            << " lost_tau_fails=" << exposed_fail[lost_tau] << '/' << exposed
+            << '\n';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1781,11 +1934,14 @@ int main(int argc, char** argv) {
       compare_forms(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } else if (mode == "predict" && argc == 4) {
       predict(argv[2], argv[3]);
+    } else if (mode == "cause" && argc == 7) {
+      find_cause(argv[2], argv[3], argv[4], argv[5], argv[6]);
     } else if (mode == "validate" && argc == 7) {
       validate_heldout(argv[2], argv[3], argv[4], argv[5], argv[6]);
     } else {
       throw std::runtime_error(
-          "usage: self-test | predict INPUT PREDICTIONS | validate INPUT "
+          "usage: self-test | cause SAMPLE INPUT OPENMP_RECOVERED "
+          "CUDA_RECOVERED CSV | predict INPUT PREDICTIONS | validate INPUT "
           "PREDICTIONS OPENMP_RECOVERED CUDA_RECOVERED CSV | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "
           "CSV | generate INPUT BRACKETS CPU_RECOVERED "
           "CUDA_RECOVERED CANDIDATES SEARCH_CSV | audit SOURCE INPUT BRACKETS "
