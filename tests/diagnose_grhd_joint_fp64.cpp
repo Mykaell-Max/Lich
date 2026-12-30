@@ -1,0 +1,342 @@
+// Diagnostic only: raw binary64 trace of the frozen Stage A EOS expression and
+// of the original conserved re-encoding, on the host and on the configured
+// Kokkos execution space, from identical serialized inputs and primitives.
+// No production source, fixture or acceptance threshold is modified here.
+#include <lich/grhd.hpp>
+#include "grhd_adaptive_recovery.hpp"
+
+#include <Kokkos_Core.hpp>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using lich::Real;
+namespace gh = lich::grhd;
+namespace sh = lich::srhd;
+namespace ad = lich::diagnostic::adaptive;
+
+constexpr int fixture_count = 358;
+// Trace order; diagnose_grhd_joint_feasibility.cpp uses the same order:
+// D tau+D E v2[9] 1-v2 sqrt W D*W E+p h h-1 p/rho eps Gamma-1 (Gamma-1)*rho
+// p_eos |p-p_eos| denominator residual | untraced residual |
+// reencoded D S0 S1 S2 tau | re-encoding scaled maximum | re-encoding status.
+constexpr int trace_count = 35;
+
+struct Stored {
+  gh::Densitized u;
+  gh::Geometry g;
+  sh::GammaLaw eos;
+};
+
+struct Trace { Real t[trace_count]; };
+
+struct Candidate {
+  int id;
+  std::string label;
+  gh::Primitive p;
+};
+
+void require(bool yes, const char* message) {
+  if (!yes) throw std::runtime_error(message);
+}
+
+double number(std::istream& stream) {
+  std::string token;
+  require(bool(stream >> token), "missing binary64 token");
+  require(token.find("0x") != std::string::npos, "token is not hexadecimal");
+  char* end = nullptr;
+  const double value = std::strtod(token.c_str(), &end);
+  require(end != token.c_str() && *end == '\0' && std::isfinite(value),
+          "invalid binary64 token");
+  return value;
+}
+
+std::vector<Stored> read_inputs(const char* path) {
+  std::ifstream stream(path);
+  require(bool(stream), "open input states");
+  std::vector<Stored> rows;
+  for (int i = 0; i < fixture_count; ++i) {
+    int id = -1;
+    require(bool(stream >> id) && id == i, "ordered input state id");
+    Stored in{};
+    in.eos.gamma = number(stream);
+    in.g.sqrt_gamma = number(stream);
+    in.g.determinant = in.g.sqrt_gamma*in.g.sqrt_gamma;
+    in.u.D = number(stream);
+    for (int j = 0; j < 3; ++j) in.u.S[j] = number(stream);
+    in.u.tau = number(stream);
+    in.g.metric.alpha = 1.0;
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k) in.g.metric.gamma[j][k] = number(stream);
+    for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k) in.g.inverse[j][k] = number(stream);
+    rows.push_back(in);
+  }
+  std::string extra;
+  require(!(stream >> extra), "input state file length");
+  return rows;
+}
+
+std::vector<Candidate> read_candidates(const char* path) {
+  std::ifstream stream(path);
+  require(bool(stream), "open candidate primitives");
+  std::vector<Candidate> rows;
+  int id = -1;
+  while (stream >> id) {
+    Candidate c{};
+    c.id = id;
+    require(id >= 0 && id < fixture_count, "candidate fixture id");
+    require(bool(stream >> c.label), "candidate label");
+    c.p.rho = number(stream);
+    for (int j = 0; j < 3; ++j) c.p.v[j] = number(stream);
+    c.p.p = number(stream);
+    rows.push_back(c);
+  }
+  require(stream.eof() && !rows.empty(), "candidate file format");
+  return rows;
+}
+
+// Same source expression as the frozen host gate in tests/grhd_test.cpp.
+Real frozen_host(const gh::Primitive& recovered, const Stored& in) {
+  const double D = in.u.D/in.g.sqrt_gamma;
+  const double E = (in.u.tau+in.u.D)/in.g.sqrt_gamma;
+  const double W = 1.0/std::sqrt(1.0-gh::velocity_squared(recovered, in.g));
+  const double h = (E+recovered.p)/(D*W);
+  const double epsilon = h-1.0-recovered.p/recovered.rho;
+  const double eos_pressure = (in.eos.gamma-1.0)*recovered.rho*epsilon;
+  return std::abs(recovered.p-eos_pressure)/
+         std::max({recovered.p,eos_pressure,1e-300});
+}
+
+// Device form: identical arithmetic with Kokkos math and explicit maxima.
+KOKKOS_INLINE_FUNCTION
+Real frozen_device(const gh::Primitive& recovered, const Stored& in) {
+  const Real D = in.u.D/in.g.sqrt_gamma;
+  const Real E = (in.u.tau+in.u.D)/in.g.sqrt_gamma;
+  const Real W = 1.0/Kokkos::sqrt(1.0-gh::velocity_squared(recovered, in.g));
+  const Real h = (E+recovered.p)/(D*W);
+  const Real epsilon = h-1.0-recovered.p/recovered.rho;
+  const Real eos_pressure = (in.eos.gamma-1.0)*recovered.rho*epsilon;
+  Real denominator = recovered.p;
+  if (denominator < eos_pressure) denominator = eos_pressure;
+  if (denominator < 1e-300) denominator = 1e-300;
+  return Kokkos::fabs(recovered.p-eos_pressure)/denominator;
+}
+
+KOKKOS_INLINE_FUNCTION
+Real scaled_error(Real a, Real b) {
+  Real scale = 1.0;
+  if (scale < Kokkos::fabs(a)) scale = Kokkos::fabs(a);
+  if (scale < Kokkos::fabs(b)) scale = Kokkos::fabs(b);
+  return Kokkos::fabs(a-b)/scale;
+}
+
+KOKKOS_INLINE_FUNCTION
+Trace evaluate(const gh::Primitive& c, const Stored& in) {
+  Trace out{};
+  Real* t = out.t;
+  int n = 0;
+  const Real D = in.u.D/in.g.sqrt_gamma;
+  t[n++] = D;
+  const Real sum = in.u.tau+in.u.D;
+  t[n++] = sum;
+  const Real E = sum/in.g.sqrt_gamma;
+  t[n++] = E;
+  Real v2 = 0.0;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) {
+      v2 += in.g.metric.gamma[i][j]*c.v[i]*c.v[j];
+      t[n++] = v2;
+    }
+  const Real remaining = 1.0-v2;
+  t[n++] = remaining;
+  const Real root = Kokkos::sqrt(remaining);
+  t[n++] = root;
+  const Real W = 1.0/root;
+  t[n++] = W;
+  const Real DW = D*W;
+  t[n++] = DW;
+  const Real Q = E+c.p;
+  t[n++] = Q;
+  const Real h = Q/DW;
+  t[n++] = h;
+  const Real excess = h-1.0;
+  t[n++] = excess;
+  const Real ratio = c.p/c.rho;
+  t[n++] = ratio;
+  const Real epsilon = excess-ratio;
+  t[n++] = epsilon;
+  const Real gm1 = in.eos.gamma-1.0;
+  t[n++] = gm1;
+  const Real weight = gm1*c.rho;
+  t[n++] = weight;
+  const Real eos_pressure = weight*epsilon;
+  t[n++] = eos_pressure;
+  const Real difference = Kokkos::fabs(c.p-eos_pressure);
+  t[n++] = difference;
+  Real denominator = c.p;
+  if (denominator < eos_pressure) denominator = eos_pressure;
+  if (denominator < 1e-300) denominator = 1e-300;
+  t[n++] = denominator;
+  t[n++] = difference/denominator;
+  t[n++] = 0.0;  // untraced residual, assigned by the caller
+
+  const auto encoded = gh::to_conserved(c, in.g, in.eos);
+  const Real a[5]{encoded.value.D, encoded.value.S[0], encoded.value.S[1],
+                  encoded.value.S[2], encoded.value.tau};
+  const Real b[5]{in.u.D, in.u.S[0], in.u.S[1], in.u.S[2], in.u.tau};
+  Real largest = 0.0;
+  for (int k = 0; k < 5; ++k) {
+    t[n++] = a[k];
+    const Real error = scaled_error(a[k], b[k]);
+    if (error > largest) largest = error;
+  }
+  t[n++] = largest;
+  t[n++] = static_cast<Real>(static_cast<int>(encoded.status));
+  return out;
+}
+
+void write_primitive(std::ostream& stream, int id, const char* method,
+                     const gh::Primitive& p) {
+  stream << id << ' ' << method << '_' << lich::ExecutionSpace::name()
+         << std::hexfloat << ' ' << p.rho << ' ' << p.v[0] << ' ' << p.v[1]
+         << ' ' << p.v[2] << ' ' << p.p << std::defaultfloat << '\n';
+}
+
+struct Recovered {
+  gh::Primitive p[3];
+  int status[3];
+};
+
+void recover(const char* input_path, const char* output_path) {
+  const auto rows = read_inputs(input_path);
+  Kokkos::View<Stored*, lich::MemorySpace> device_in("joint_in", rows.size());
+  Kokkos::View<Recovered*, lich::MemorySpace> device_out("joint_recovered",
+                                                       rows.size());
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  for (std::size_t i = 0; i < rows.size(); ++i) host_in(i) = rows[i];
+  Kokkos::deep_copy(device_in, host_in);
+  Kokkos::parallel_for("joint_recover",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0, fixture_count),
+      KOKKOS_LAMBDA(const int i) {
+    const Stored in = device_in(i);
+    Recovered out{};
+    const auto production = gh::recover(in.u, in.g, in.eos);
+    out.p[0] = production.value;
+    out.status[0] = static_cast<int>(production.status);
+    const auto dd = ad::recover(in.u, in.g, in.eos,
+                                ad::Strategy::unconditional_dd, false);
+    out.p[1] = dd.candidate.primitive;
+    out.status[1] = static_cast<int>(dd.candidate.status);
+    const auto filter = ad::recover(in.u, in.g, in.eos,
+                                    ad::Strategy::per_residual, false);
+    out.p[2] = filter.candidate.primitive;
+    out.status[2] = static_cast<int>(filter.candidate.status);
+    device_out(i) = out;
+  });
+  Kokkos::fence();
+  const auto result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                                        device_out);
+  std::ofstream stream(output_path);
+  require(bool(stream), "open recovered candidate output");
+  const char* names[3]{"prod", "dd", "filter"};
+  int rejected = 0;
+  for (int i = 0; i < fixture_count; ++i)
+    for (int m = 0; m < 3; ++m) {
+      if (result(i).status[m] != 0) {
+        ++rejected;
+        std::cout << "M7 joint recover id=" << i << " method=" << names[m]
+                  << " status=" << result(i).status[m] << '\n';
+        continue;
+      }
+      write_primitive(stream, i, names[m], result(i).p[m]);
+    }
+  require(bool(stream), "write recovered candidates");
+  std::cout << "M7 joint recover backend=" << lich::ExecutionSpace::name()
+            << " input=" << input_path << " rejected=" << rejected << '\n';
+}
+
+void write_trace(std::ostream& stream, const Candidate& c, const char* space,
+                 const Trace& trace) {
+  const auto bits = [&stream](double x) {
+    stream << ' ' << std::setw(16) << std::bit_cast<std::uint64_t>(x);
+  };
+  stream << std::dec << c.id << ' ' << c.label << ' ' << space << std::hex
+         << std::setfill('0');
+  bits(c.p.rho);
+  for (int j = 0; j < 3; ++j) bits(c.p.v[j]);
+  bits(c.p.p);
+  for (int k = 0; k < trace_count; ++k) bits(trace.t[k]);
+  stream << std::dec << '\n';
+}
+
+void trace(const char* input_path, const char* candidate_path,
+           const char* output_path) {
+  const auto rows = read_inputs(input_path);
+  const auto candidates = read_candidates(candidate_path);
+  const int count = static_cast<int>(candidates.size());
+  Kokkos::View<Stored*, lich::MemorySpace> device_in("joint_trace_in", count);
+  Kokkos::View<gh::Primitive*, lich::MemorySpace> device_p("joint_trace_p",
+                                                         count);
+  Kokkos::View<Trace*, lich::MemorySpace> device_out("joint_trace_out", count);
+  auto host_in = Kokkos::create_mirror_view(device_in);
+  auto host_p = Kokkos::create_mirror_view(device_p);
+  for (int i = 0; i < count; ++i) {
+    host_in(i) = rows[candidates[i].id];
+    host_p(i) = candidates[i].p;
+  }
+  Kokkos::deep_copy(device_in, host_in);
+  Kokkos::deep_copy(device_p, host_p);
+  Kokkos::parallel_for("joint_trace",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0, count),
+      KOKKOS_LAMBDA(const int i) {
+    const Stored in = device_in(i);
+    const gh::Primitive p = device_p(i);
+    Trace out = evaluate(p, in);
+    out.t[27] = frozen_device(p, in);
+    device_out(i) = out;
+  });
+  Kokkos::fence();
+  const auto result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                                        device_out);
+  std::ofstream stream(output_path);
+  require(bool(stream), "open trace output");
+  for (int i = 0; i < count; ++i) {
+    const Stored& in = rows[candidates[i].id];
+    Trace host = evaluate(candidates[i].p, in);
+    host.t[27] = frozen_host(candidates[i].p, in);
+    write_trace(stream, candidates[i], "host", host);
+    write_trace(stream, candidates[i], "exec", result(i));
+  }
+  require(bool(stream), "write traces");
+  std::cout << "M7 joint trace backend=" << lich::ExecutionSpace::name()
+            << " input=" << input_path << " candidates=" << count
+            << " output=" << output_path << '\n';
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Kokkos::ScopeGuard guard(argc, argv);
+  try {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "recover" && argc == 4) recover(argv[2], argv[3]);
+    else if (mode == "trace" && argc == 5) trace(argv[2], argv[3], argv[4]);
+    else throw std::runtime_error(
+        "usage: recover INPUT OUTPUT | trace INPUT CANDIDATES OUTPUT");
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "M7 joint fp64 ERROR: " << error.what() << '\n';
+    return 1;
+  }
+}
