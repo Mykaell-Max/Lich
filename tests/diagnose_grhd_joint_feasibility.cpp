@@ -484,6 +484,7 @@ struct Prediction { double z, r12, literature, condition, energy; };
 bool find_bracket(const State& s, Bracket& b);
 Prediction predict_error(const State& s, const Bracket& b);
 double binomial_tail(int n, int successes);
+double conditioned_limit(double condition);
 
 // ---------------------------------------------------------------------------
 // Self-tests with independently known results
@@ -575,6 +576,8 @@ void self_test() {
   // At rest p=(Gamma-1)tau/sqrt(gamma), so the condition number is 1+1.
   require(std::fabs(predict_error(s, b).condition/unit-2.0) < 1e-12,
           "static condition number");
+  require(conditioned_limit(5e-11) == 1e-10 && conditioned_limit(1e-10) == 1e-10 &&
+          conditioned_limit(2e-10) == 10.0*2e-10, "conditioned limit regimes");
   // Adding |F_tau|E/(p F_p)=(1/3)*2/((1/2)*(2/3))=2 for a rounded energy sum.
   require(std::fabs(predict_error(s, b).energy/unit-4.0) < 1e-12,
           "static energy-sum predictor");
@@ -1915,6 +1918,203 @@ void find_cause(const char* sample, const char* input, const char* openmp,
             << '\n';
 }
 
+// ---------------------------------------------------------------------------
+// Conditioning-aware limit applied to existing recoveries (D058)
+// ---------------------------------------------------------------------------
+
+constexpr double conditioned_factor = 10.0;
+
+// The frozen limit applies wherever first-order conditioning allows it.
+double conditioned_limit(double condition) {
+  return condition <= root_limit ? root_limit : conditioned_factor*condition;
+}
+
+struct Conditioned {
+  bool returned{}, frozen{}, rule_root{}, rule_both{}, encode{};
+  double root{std::numeric_limits<double>::infinity()};
+  double eos{std::numeric_limits<double>::infinity()};
+};
+
+Conditioned judge(const Primitive& c, const State& s, const Bracket& b,
+                  double limit, double encoding) {
+  const Certified math = certify(c, s, b, encoding);
+  Conditioned out{};
+  if (!math.physical) return out;
+  out.returned = true;
+  out.encode = math.encode_verdict == Verdict::pass;
+  const bool root = classify(math.root, limit) == Verdict::pass;
+  const bool eos_fixed = math.eos_verdict == Verdict::pass;
+  out.frozen = math.root_verdict == Verdict::pass && eos_fixed && out.encode;
+  out.rule_root = root && eos_fixed && out.encode;
+  out.rule_both = root && classify(math.eos, limit) == Verdict::pass && out.encode;
+  out.root = rounded(math.root.hi, MPFR_RNDU);
+  out.eos = rounded(math.eos.hi, MPFR_RNDU);
+  return out;
+}
+
+void apply_conditioning(const std::string& dataset, const std::string& kind,
+                        const char* input, const char* openmp, const char* cuda,
+                        const char* path) {
+  require(kind == "fixtures" || kind == "sample", "dataset kind");
+  const bool fixtures = kind == "fixtures";
+  const int count = fixtures ? fixture_count : heldout_count;
+  const std::vector<std::string> methods{"prod", "regrouped",
+      "regrouped_unscaled", "tau_inv", "rounded"};
+  constexpr int production = 0, regrouped = 1, rounded_index = 4;
+  const int method_count = static_cast<int>(methods.size());
+  const auto stored = read_inputs(input, count);
+  std::vector<std::map<int, Primitive>> recovered(2*rounded_index);
+  const char* paths[2]{openmp, cuda};
+  const char* suffix[2]{"_OpenMP", "_Cuda"};
+  for (int e = 0; e < 2; ++e)
+    for (const Labelled& row : read_candidates(paths[e], count))
+      for (int m = 0; m < rounded_index; ++m)
+        if (row.label == methods[m]+suffix[e])
+          require(recovered[2*m+e].emplace(row.id, row.p).second,
+                  "unique recovery row");
+  for (const auto& rows : recovered)
+    require(!rows.empty(), "every method on every backend");
+
+  std::vector<int> usable(count, 0);
+  std::vector<Prediction> models(count);
+  std::vector<std::vector<Conditioned>> results(
+      count, std::vector<Conditioned>(method_count));
+  std::vector<std::string> errors(count);
+  const bool thread_safe = mpfr_buildopt_tls_p() != 0;
+#pragma omp parallel for schedule(dynamic, 8) if(thread_safe)
+  for (int i = 0; i < count; ++i) {
+    try {
+      const State s = prepare(stored[i]);
+      Bracket root{};
+      if (!find_bracket(s, root)) {
+        require(!fixtures, "fixture without a positive root");
+        continue;
+      }
+      models[i] = predict_error(s, root);
+      require(std::isfinite(models[i].condition) && models[i].condition > 0.0 &&
+              std::isfinite(models[i].literature) && models[i].literature > 0.0,
+              "finite positive predictors");
+      usable[i] = 1;
+      const double limit = conditioned_limit(models[i].condition);
+      const double encoding = fixtures ? encode_limit(i) : heldout_encode_limit;
+      for (int m = 0; m < rounded_index; ++m) {
+        Conditioned both[2];
+        for (int e = 0; e < 2; ++e) {
+          const auto row = recovered[2*m+e].find(i);
+          if (row != recovered[2*m+e].end())
+            both[e] = judge(row->second, s, root, limit, encoding);
+        }
+        Conditioned& out = results[i][m];
+        out.returned = both[0].returned && both[1].returned;
+        out.encode = both[0].encode && both[1].encode;
+        out.frozen = both[0].frozen && both[1].frozen;
+        out.rule_root = both[0].rule_root && both[1].rule_root;
+        out.rule_both = both[0].rule_both && both[1].rule_both;
+        out.root = std::max(both[0].root, both[1].root);
+        out.eos = std::max(both[0].eos, both[1].eos);
+      }
+      results[i][rounded_index] = judge(rounded_reference(s, root.lower), s,
+                                        root, limit, encoding);
+    } catch (const std::exception& error) {
+      errors[i] = error.what();
+    }
+  }
+
+  std::ofstream csv(path);
+  require(bool(csv), "open conditioning output");
+  csv << std::setprecision(17) << "id,z,r12,lit,cond,limit";
+  for (const auto& m : methods)
+    csv << ',' << m << "_root," << m << "_eos," << m << "_encode," << m
+        << "_frozen," << m << "_rule_root," << m << "_rule_both";
+  csv << '\n';
+  int states = 0, low = 0, near = 0;
+  for (int i = 0; i < count; ++i) {
+    require(errors[i].empty(), dataset+" state "+std::to_string(i)+": "+errors[i]);
+    if (!usable[i]) continue;
+    const Prediction& model = models[i];
+    ++states;
+    low += model.condition <= root_limit;
+    near += model.condition > 0.9*root_limit && model.condition < 1.1*root_limit;
+    csv << i << ',' << model.z << ',' << model.r12 << ',' << model.literature
+        << ',' << model.condition << ',' << conditioned_limit(model.condition);
+    for (const Conditioned& x : results[i])
+      csv << ',' << x.root << ',' << x.eos << ',' << x.encode << ',' << x.frozen
+          << ',' << x.rule_root << ',' << x.rule_both;
+    csv << '\n';
+  }
+  csv.flush();
+  require(bool(csv), "write conditioning output");
+  require(states > 0, "usable states");
+
+  std::cout << std::setprecision(6) << "M7 conditioning dataset=" << dataset
+            << " states=" << states << " cond_at_most_1e-10=" << low
+            << " cond_above=" << states-low << " within_10pct_of_boundary="
+            << near << '\n';
+  int low_fail[5]{}, high_root_fail[5]{}, high_both_fail[5]{};
+  Worst by_literature[5];
+  for (int m = 0; m < method_count; ++m) {
+    int returned = 0, frozen = 0, rule_root = 0, rule_both = 0;
+    Worst by_condition;
+    std::string low_ids, high_root_ids, high_both_ids;
+    for (int i = 0; i < count; ++i) {
+      if (!usable[i]) continue;
+      const Conditioned& x = results[i][m];
+      returned += x.returned;
+      frozen += x.frozen;
+      rule_root += x.rule_root;
+      rule_both += x.rule_both;
+      const double error = std::max(x.root, x.eos);
+      by_condition.take(error/models[i].condition, i);
+      by_literature[m].take(error/models[i].literature, i);
+      const std::string id = ' '+std::to_string(i);
+      if (models[i].condition <= root_limit) {
+        if (!x.frozen) { ++low_fail[m]; low_ids += id; }
+      } else {
+        if (!x.rule_root) { ++high_root_fail[m]; high_root_ids += id; }
+        if (!x.rule_both) { ++high_both_fail[m]; high_both_ids += id; }
+      }
+    }
+    std::cout << "M7 conditioning dataset=" << dataset << " method=" << methods[m]
+              << " returned=" << returned << " frozen_pass=" << frozen
+              << " rule_root_pass=" << rule_root << " rule_both_pass=" << rule_both
+              << " low_fail=" << low_fail[m] << '/' << low << " high_root_fail="
+              << high_root_fail[m] << '/' << states-low << " high_both_fail="
+              << high_both_fail[m] << '/' << states-low << " max_error/cond="
+              << by_condition << " max_error/lit=" << by_literature[m];
+    if (fixtures)
+      std::cout << " low_fail_ids=[" << low_ids << " ] high_root_fail_ids=["
+                << high_root_ids << " ] high_both_fail_ids=[" << high_both_ids
+                << " ]";
+    std::cout << '\n';
+  }
+
+  if (fixtures)
+    for (int i = 0; i < count; ++i) {
+      if (i != 260 && i != 322 && results[i][regrouped].frozen) continue;
+      const Conditioned& x = results[i][regrouped];
+      std::cout << "M7 conditioning dataset=" << dataset << " fixture=" << i
+                << " cond=" << models[i].condition << " lit="
+                << models[i].literature << " limit="
+                << conditioned_limit(models[i].condition) << " regrouped_root="
+                << x.root << " regrouped_eos=" << x.eos << " encode=" << x.encode
+                << " frozen=" << x.frozen << " rule_root=" << x.rule_root
+                << " rule_both=" << x.rule_both << " production_root="
+                << results[i][production].root << " production_eos="
+                << results[i][production].eos << '\n';
+    }
+
+  const auto report = [&](const char* criterion, bool evaluable, bool holds) {
+    std::cout << "M7 conditioning dataset=" << dataset << ' ' << criterion
+              << " verdict=" << (!evaluable ? "NOT_EVALUABLE" :
+                                 holds ? "SUPPORTED" : "REJECTED") << '\n';
+  };
+  report("C1", low > 0, low_fail[regrouped] == 0);
+  report("C2_root", states > low, high_root_fail[regrouped] == 0);
+  report("C2_both", states > low, high_both_fail[regrouped] == 0);
+  report("C3", low > 0, low_fail[production] > 0);
+  report("C4", true, by_literature[regrouped].value <= conditioned_factor);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1936,11 +2136,14 @@ int main(int argc, char** argv) {
       predict(argv[2], argv[3]);
     } else if (mode == "cause" && argc == 7) {
       find_cause(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    } else if (mode == "conditioning" && argc == 8) {
+      apply_conditioning(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } else if (mode == "validate" && argc == 7) {
       validate_heldout(argv[2], argv[3], argv[4], argv[5], argv[6]);
     } else {
       throw std::runtime_error(
-          "usage: self-test | cause SAMPLE INPUT OPENMP_RECOVERED "
+          "usage: self-test | conditioning DATASET fixtures|sample INPUT "
+          "OPENMP_RECOVERED CUDA_RECOVERED CSV | cause SAMPLE INPUT OPENMP_RECOVERED "
           "CUDA_RECOVERED CSV | predict INPUT PREDICTIONS | validate INPUT "
           "PREDICTIONS OPENMP_RECOVERED CUDA_RECOVERED CSV | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "
           "CSV | generate INPUT BRACKETS CPU_RECOVERED "
