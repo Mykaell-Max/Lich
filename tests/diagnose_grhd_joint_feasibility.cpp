@@ -163,11 +163,11 @@ double read_hex(std::istream& stream) {
   return value;
 }
 
-std::vector<Stored> read_inputs(const char* path) {
+std::vector<Stored> read_inputs(const char* path, int count = fixture_count) {
   std::ifstream stream(path);
   require(bool(stream), "open input states");
   std::vector<Stored> rows;
-  for (int i = 0; i < fixture_count; ++i) {
+  for (int i = 0; i < count; ++i) {
     int id = -1;
     require(bool(stream >> id) && id == i, "ordered input state id");
     Stored in{};
@@ -480,6 +480,10 @@ void encode_sequence(const Primitive& c, const Stored& in, int variant,
 
 struct Scaling { double r12, r31; };
 Scaling scaling(const State& s, const Bracket& b);
+struct Prediction { double z, r12, literature, condition; };
+bool find_bracket(const State& s, Bracket& b);
+Prediction predict_error(const State& s, const Bracket& b);
+double binomial_tail(int n, int successes);
 
 // ---------------------------------------------------------------------------
 // Self-tests with independently known results
@@ -565,6 +569,62 @@ void self_test() {
   const double unit = std::numeric_limits<double>::epsilon();
   require(std::fabs(model.r12/unit-4.0/3.0) < 1e-12 &&
           std::fabs(model.r31/unit-7.0/6.0) < 1e-12, "error scalings");
+  // Same state, v^2=1/4: 1+1/3+2*(1/3)/(1-1/6)=32/15.
+  require(std::fabs(predict_error(m, {std::nextafter(1.0, 0.0), 1.0}).literature/
+                    unit-32.0/15.0) < 1e-12, "literature predictor");
+  // At rest p=(Gamma-1)tau/sqrt(gamma), so the condition number is 1+1.
+  require(std::fabs(predict_error(s, b).condition/unit-2.0) < 1e-12,
+          "static condition number");
+  Bracket searched{};
+  require(find_bracket(s, searched) && bits(searched.lower) == bits(b.lower) &&
+          bits(searched.upper) == bits(b.upper), "static root bracket");
+  Stored cold = still;
+  cold.tau = -0.5;
+  require(!find_bracket(prepare(cold), searched), "state without a root");
+  // Independent check: central differences of the certified root itself.
+  Stored general{};
+  general.gamma = 1.4; general.sg = 1.6; general.D = 1.2; general.tau = 0.9;
+  const double momentum[3]{0.5, -0.3, 0.4};
+  const double metric[3][3]{{2.0, 0.3, 0.1}, {0.3, 1.5, -0.2}, {0.1, -0.2, 1.0}};
+  for (int i = 0; i < 3; ++i) {
+    general.S[i] = momentum[i];
+    for (int j = 0; j < 3; ++j) general.g[i][j] = metric[i][j];
+  }
+  const auto pressure = [](const Stored& in) {
+    Bracket found{};
+    require(find_bracket(prepare(in), found), "perturbed root");
+    return found.lower;
+  };
+  constexpr double step = 0x1p-20;
+  const double center = pressure(general);
+  double summed = 0.0;
+  for (int n = 0; n < 12; ++n) {
+    double side[2]{};
+    for (int k = 0; k < 2; ++k) {
+      Stored moved = general;
+      const double factor = k == 0 ? 1.0-step : 1.0+step;
+      if (n == 0) moved.sg *= factor;
+      else if (n == 1) moved.D *= factor;
+      else if (n == 2) moved.tau *= factor;
+      else if (n < 6) moved.S[n-3] *= factor;
+      else {
+        const int row[6]{0, 1, 2, 0, 0, 1}, column[6]{0, 1, 2, 1, 2, 2};
+        const int i = row[n-6], j = column[n-6];
+        moved.g[i][j] *= factor;
+        if (i != j) moved.g[j][i] *= factor;
+      }
+      side[k] = pressure(moved);
+    }
+    summed += std::fabs(side[1]-side[0])/(2.0*step*center);
+  }
+  Bracket middle{};
+  require(find_bracket(prepare(general), middle), "general root");
+  const double predicted = predict_error(prepare(general), middle).condition/unit;
+  require(std::fabs(summed/predicted-1.0) < 1e-6,
+          "condition number against finite differences");
+  require(std::fabs(binomial_tail(3, 2)-0.5) < 1e-13 &&
+          std::fabs(binomial_tail(10, 10)-0x1p-10) < 1e-13 &&
+          binomial_tail(0, 0) == 1.0, "binomial tail");
   const Range two = sqrt_range(Rational(2));
   require(two.lo*two.lo < 2 && two.hi*two.hi > 2, "directed square root");
   double native[eos_fields], soft[eos_fields];
@@ -805,7 +865,8 @@ Domain necessary_domain(const State& s, const Bracket& b, double limit_value) {
 
 struct Labelled { int id; std::string label; Primitive p; };
 
-std::vector<Labelled> read_candidates(const char* path) {
+std::vector<Labelled> read_candidates(const char* path,
+                                      int count = fixture_count) {
   std::ifstream stream(path);
   require(bool(stream), "open recovered primitives");
   std::vector<Labelled> rows;
@@ -813,7 +874,7 @@ std::vector<Labelled> read_candidates(const char* path) {
   while (stream >> id) {
     Labelled c{};
     c.id = id;
-    require(id >= 0 && id < fixture_count && bool(stream >> c.label),
+    require(id >= 0 && id < count && bool(stream >> c.label),
             "recovered primitive row");
     c.p.rho = read_hex(stream);
     for (double& v : c.p.v) v = read_hex(stream);
@@ -1388,6 +1449,319 @@ void compare_forms(const char* source, const char* input, const char* brackets,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Held-out validation (D055): predictions are written before any recovery runs
+// ---------------------------------------------------------------------------
+
+constexpr int heldout_stratum = 2048;
+constexpr int heldout_count = 2*heldout_stratum;
+constexpr double heldout_encode_limit = 1e-6;
+constexpr double heldout_factor = 100.0;
+
+// Adjacent binary64 bracket of the unique positive root by exact signs.
+bool find_bracket(const State& s, Bracket& b) {
+  if (root_sign(s, Rational(0)) >= 0) return false;
+  double high = nearest(s.E);
+  for (int i = 0; root_sign(s, exact(high)) < 0; ++i) {
+    require(i < 64, "root upper bound");
+    high *= 2.0;
+  }
+  std::uint64_t below = 0, above = bits(high);
+  while (above-below > 1) {
+    const std::uint64_t middle = below+(above-below)/2;
+    if (root_sign(s, exact(std::bit_cast<double>(middle))) < 0) below = middle;
+    else above = middle;
+  }
+  b = {std::bit_cast<double>(below), std::bit_cast<double>(above)};
+  require(b.lower > 0.0, "positive lower bracket");
+  return true;
+}
+
+Prediction predict_error(const State& s, const Bracket& b) {
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  const Rational p = exact(b.lower), Q = s.E+p, k = (s.gamma-1)/s.gamma;
+  const Rational v2 = s.M/(Q*Q), tau = s.E-s.D;
+  const Rational root = sqrt_range(Rational(1-v2)).lo;
+  Prediction out{};
+  const double z2 = nearest(Rational(s.M/(Q*Q-s.M)));
+  out.z = std::sqrt(z2);
+  out.r12 = scaling(s, b).r12;
+  const double gamma = nearest(s.gamma), rho = nearest(Rational(s.D*root));
+  const double cs2 = gamma*b.lower/(rho+gamma*b.lower/(gamma-1.0));
+  out.literature = out.r12+eps*gamma*z2/(1.0-nearest(v2)*cs2);
+
+  const Rational ratio = s.D*s.M/(Q*Q*Q*root);
+  const Rational by_tau = k*(ratio-1-v2), by_D = by_tau+k*root;
+  const Rational by_M = k*(1/Q-s.D/(2*Q*Q*root)), by_p = 1+by_tau;
+  require(sgn(by_p) > 0, "monotonic pressure root");
+  Rational momentum = 0, geometry = 0;
+  for (int i = 0; i < 3; ++i) {
+    momentum += magnitude(Rational(s.conserved[i+1]*s.raised[i]/s.sg));
+    for (int j = 0; j < 3; ++j)
+      geometry += magnitude(Rational(s.raised[i]*s.g[i][j]*s.raised[j]));
+  }
+  const Rational change = magnitude(by_D)*s.D+magnitude(by_tau)*magnitude(tau)+
+                          magnitude(by_M)*(2*momentum+geometry);
+  out.condition = eps*nearest(Rational(1+change/(p*by_p)));
+  return out;
+}
+
+// P(X>=successes) for X~Binomial(n,1/2): the one-sided exact McNemar p-value.
+double binomial_tail(int n, int successes) {
+  double sum = 0.0;
+  for (int k = n; k >= successes; --k)
+    sum += std::exp(std::lgamma(n+1.0)-std::lgamma(k+1.0)-std::lgamma(n-k+1.0)-
+                    n*std::log(2.0));
+  return std::min(sum, 1.0);
+}
+
+void predict(const char* input, const char* path) {
+  const auto stored = read_inputs(input, heldout_count);
+  std::vector<std::string> lines(heldout_count), errors(heldout_count);
+  std::vector<int> valid(heldout_count, 0);
+  std::vector<Prediction> all(heldout_count);
+  const bool thread_safe = mpfr_buildopt_tls_p() != 0;
+#pragma omp parallel for schedule(dynamic, 16) if(thread_safe)
+  for (int i = 0; i < heldout_count; ++i) {
+    try {
+      const State s = prepare(stored[i]);
+      Bracket b{};
+      if (!find_bracket(s, b)) continue;
+      all[i] = predict_error(s, b);
+      std::ostringstream line;
+      line << i << std::hexfloat << ' ' << b.lower << ' ' << b.upper << ' '
+           << all[i].z << ' ' << all[i].r12 << ' ' << all[i].literature << ' '
+           << all[i].condition << '\n';
+      lines[i] = line.str();
+      valid[i] = 1;
+    } catch (const std::exception& error) {
+      errors[i] = error.what();
+    }
+  }
+  std::ofstream stream(path);
+  require(bool(stream), "open prediction output");
+  int usable = 0;
+  std::string excluded;
+  int low[2]{}, middle[2]{}, high[2]{};
+  for (int i = 0; i < heldout_count; ++i) {
+    require(errors[i].empty(), "held-out state "+std::to_string(i)+": "+errors[i]);
+    if (!valid[i]) {
+      excluded += ' '+std::to_string(i);
+      continue;
+    }
+    ++usable;
+    stream << lines[i];
+    const double values[2]{all[i].literature, all[i].condition};
+    for (int n = 0; n < 2; ++n)
+      ++(values[n] <= 1e-10 ? low[n] : values[n] > 1e-9 ? high[n] : middle[n]);
+  }
+  stream.flush();
+  require(bool(stream), "write prediction output");
+  std::cout << "M7 heldout predict states=" << heldout_count << " usable="
+            << usable << " no_positive_root=" << (excluded.empty() ? " none" : excluded)
+            << '\n';
+  const char* names[2]{"lit", "cond"};
+  for (int n = 0; n < 2; ++n)
+    std::cout << "M7 heldout predict predictor=" << names[n] << " at_most_1e-10="
+              << low[n] << " between=" << middle[n] << " above_1e-9=" << high[n]
+              << '\n';
+}
+
+struct Score {
+  bool pass{}, root{}, eos{}, encode{}, inconclusive{}, returned{};
+  double error{std::numeric_limits<double>::infinity()};
+};
+
+Score score(const Primitive& c, const State& s, const Bracket& b) {
+  const Certified math = certify(c, s, b, heldout_encode_limit);
+  Score out{};
+  if (!math.physical) return out;
+  out.returned = true;
+  out.root = math.root_verdict == Verdict::pass;
+  out.eos = math.eos_verdict == Verdict::pass;
+  out.encode = math.encode_verdict == Verdict::pass;
+  out.inconclusive = math.root_verdict == Verdict::inconclusive ||
+                     math.eos_verdict == Verdict::inconclusive ||
+                     math.encode_verdict == Verdict::inconclusive;
+  out.pass = out.root && out.eos && out.encode;
+  out.error = std::max(rounded(math.root.hi, MPFR_RNDU),
+                       rounded(math.eos.hi, MPFR_RNDU));
+  return out;
+}
+
+void validate_heldout(const char* input, const char* predictions,
+                      const char* openmp, const char* cuda, const char* path) {
+  const std::vector<std::string> methods{"prod", "dd", "tau_inv", "tau_cov",
+                                         "master_inv", "master_cov", "rounded"};
+  const int method_count = static_cast<int>(methods.size()), rounded_index = 6;
+  const auto stored = read_inputs(input, heldout_count);
+  std::vector<int> usable(heldout_count, 0);
+  std::vector<Bracket> roots(heldout_count);
+  std::vector<Prediction> models(heldout_count);
+  {
+    std::ifstream stream(predictions);
+    require(bool(stream), "open predictions");
+    int id = -1;
+    while (stream >> id) {
+      require(id >= 0 && id < heldout_count && !usable[id], "prediction id");
+      usable[id] = 1;
+      roots[id].lower = read_hex(stream);
+      roots[id].upper = read_hex(stream);
+      models[id].z = read_hex(stream);
+      models[id].r12 = read_hex(stream);
+      models[id].literature = read_hex(stream);
+      models[id].condition = read_hex(stream);
+    }
+    require(stream.eof(), "prediction file format");
+  }
+  // recovered[method][backend][id]
+  std::vector<std::map<int, Primitive>> recovered(2*method_count);
+  const char* paths[2]{openmp, cuda};
+  const char* suffix[2]{"_OpenMP", "_Cuda"};
+  for (int e = 0; e < 2; ++e)
+    for (const Labelled& row : read_candidates(paths[e], heldout_count)) {
+      int found = -1;
+      for (int m = 0; m < rounded_index; ++m)
+        if (row.label == methods[m]+suffix[e]) found = m;
+      require(found >= 0, "recovery label "+row.label);
+      require(recovered[2*found+e].emplace(row.id, row.p).second,
+              "unique recovery row");
+    }
+  for (int m = 0; m < 2*rounded_index; ++m)
+    require(!recovered[m].empty(), "every method on every backend");
+
+  // Combined over backends: larger error, and every criterion on both.
+  std::vector<std::vector<Score>> scores(heldout_count,
+                                         std::vector<Score>(method_count));
+  std::vector<std::string> errors(heldout_count);
+  const bool thread_safe = mpfr_buildopt_tls_p() != 0;
+#pragma omp parallel for schedule(dynamic, 16) if(thread_safe)
+  for (int i = 0; i < heldout_count; ++i) {
+    if (!usable[i]) continue;
+    try {
+      const State s = prepare(stored[i]);
+      require(bits(roots[i].upper) == bits(roots[i].lower)+1 &&
+              root_sign(s, exact(roots[i].lower)) < 0 &&
+              root_sign(s, exact(roots[i].upper)) >= 0, "exact bracket signs");
+      for (int m = 0; m < rounded_index; ++m) {
+        Score both[2];
+        for (int e = 0; e < 2; ++e) {
+          const auto row = recovered[2*m+e].find(i);
+          if (row != recovered[2*m+e].end())
+            both[e] = score(row->second, s, roots[i]);
+        }
+        Score& out = scores[i][m];
+        out.returned = both[0].returned && both[1].returned;
+        out.root = both[0].root && both[1].root;
+        out.eos = both[0].eos && both[1].eos;
+        out.encode = both[0].encode && both[1].encode;
+        out.pass = both[0].pass && both[1].pass;
+        out.inconclusive = both[0].inconclusive || both[1].inconclusive;
+        out.error = std::max(both[0].error, both[1].error);
+      }
+      scores[i][rounded_index] =
+          score(rounded_reference(s, roots[i].lower), s, roots[i]);
+    } catch (const std::exception& error) {
+      errors[i] = error.what();
+    }
+  }
+
+  std::ofstream csv(path);
+  require(bool(csv), "open validation output");
+  csv << std::setprecision(17) << "id,stratum,z,r12,lit,cond";
+  for (const auto& m : methods) csv << ',' << m << "_error," << m << "_pass";
+  csv << '\n';
+  for (int i = 0; i < heldout_count; ++i) {
+    require(errors[i].empty(), "held-out state "+std::to_string(i)+": "+errors[i]);
+    if (!usable[i]) continue;
+    csv << i << ',' << (i < heldout_stratum ? 'A' : 'B') << ',' << models[i].z
+        << ',' << models[i].r12 << ',' << models[i].literature << ','
+        << models[i].condition;
+    for (const Score& x : scores[i]) csv << ',' << x.error << ',' << x.pass;
+    csv << '\n';
+  }
+  csv.flush();
+  require(bool(csv), "write validation output");
+
+  std::cout << std::setprecision(4);
+  const char* strata[3]{"A", "B", "all"};
+  const char* names[2]{"lit", "cond"};
+  for (int g = 0; g < 3; ++g)
+    for (int m = 0; m < method_count; ++m) {
+      int n = 0, returned = 0, root = 0, eos = 0, encode = 0, pass = 0;
+      int inconclusive = 0;
+      Worst error, ratio[2];
+      int count[2][3]{}, fails[2][3]{};
+      for (int i = 0; i < heldout_count; ++i) {
+        if (!usable[i] || (g < 2 && (i < heldout_stratum) != (g == 0))) continue;
+        const Score& x = scores[i][m];
+        ++n;
+        returned += x.returned;
+        root += x.root;
+        eos += x.eos;
+        encode += x.encode;
+        pass += x.pass;
+        inconclusive += x.inconclusive;
+        error.take(x.error, i);
+        const double value[2]{models[i].literature, models[i].condition};
+        for (int k = 0; k < 2; ++k) {
+          const int bin = value[k] <= 1e-10 ? 0 : value[k] > 1e-9 ? 2 : 1;
+          ++count[k][bin];
+          fails[k][bin] += !x.pass;
+          ratio[k].take(x.error/value[k], i);
+        }
+      }
+      std::cout << "M7 heldout stratum=" << strata[g] << " method=" << methods[m]
+                << " n=" << n << " returned=" << returned << " pass=" << pass
+                << " root=" << root << " eos=" << eos << " encode=" << encode
+                << " inconclusive=" << inconclusive << " max_error=" << error;
+      for (int k = 0; k < 2; ++k)
+        std::cout << ' ' << names[k] << "_fail_low/mid/high=" << fails[k][0]
+                  << ':' << count[k][0] << '/' << fails[k][1] << ':'
+                  << count[k][1] << '/' << fails[k][2] << ':' << count[k][2]
+                  << " max_error/" << names[k] << '=' << ratio[k];
+      std::cout << '\n';
+    }
+
+  // Predeclared hypotheses for tau_cov.
+  constexpr int subject = 3, production = 0;
+  for (int k = 0; k < 2; ++k) {
+    int low = 0, low_fail = 0, high = 0, high_fail = 0, exceed = 0, missing = 0;
+    Worst ratio;
+    for (int i = 0; i < heldout_count; ++i) {
+      if (!usable[i]) continue;
+      const Score& x = scores[i][subject];
+      const double value = k == 0 ? models[i].literature : models[i].condition;
+      missing += !x.returned;
+      if (x.returned) ratio.take(x.error/value, i);
+      exceed += x.returned && x.error > heldout_factor*value;
+      if (value <= 1e-10) { ++low; low_fail += !x.pass; }
+      if (value > 1e-9) { ++high; high_fail += !x.pass; }
+    }
+    std::cout << "M7 heldout H1 predictor=" << names[k] << " verdict="
+              << (exceed == 0 && missing == 0 ? "SUPPORTED" : "REJECTED")
+              << " exceed_100x=" << exceed << " not_returned=" << missing
+              << " max_error/prediction=" << ratio << '\n';
+    const char* verdict = low == 0 || high == 0 ? "NOT_EVALUABLE" :
+        100*low_fail <= low && 100*high_fail >= 80*high ? "SUPPORTED" : "REJECTED";
+    std::cout << "M7 heldout H2 predictor=" << names[k] << " verdict=" << verdict
+              << " fail_when_at_most_1e-10=" << low_fail << '/' << low
+              << " fail_when_above_1e-9=" << high_fail << '/' << high << '\n';
+  }
+  int only_subject = 0, only_production = 0;
+  for (int i = 0; i < heldout_count; ++i) {
+    if (!usable[i]) continue;
+    only_subject += scores[i][subject].pass && !scores[i][production].pass;
+    only_production += !scores[i][subject].pass && scores[i][production].pass;
+  }
+  const double p_value = binomial_tail(only_subject+only_production, only_subject);
+  std::cout << "M7 heldout H3 verdict="
+            << (only_subject > only_production && p_value < 0.01 ? "SUPPORTED"
+                                                               : "REJECTED")
+            << " only_tau_cov=" << only_subject << " only_production="
+            << only_production << " mcnemar_p=" << p_value << '\n';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1405,9 +1779,14 @@ int main(int argc, char** argv) {
       audit(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
     } else if (mode == "forms" && argc == 8) {
       compare_forms(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+    } else if (mode == "predict" && argc == 4) {
+      predict(argv[2], argv[3]);
+    } else if (mode == "validate" && argc == 7) {
+      validate_heldout(argv[2], argv[3], argv[4], argv[5], argv[6]);
     } else {
       throw std::runtime_error(
-          "usage: self-test | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "
+          "usage: self-test | predict INPUT PREDICTIONS | validate INPUT "
+          "PREDICTIONS OPENMP_RECOVERED CUDA_RECOVERED CSV | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "
           "CSV | generate INPUT BRACKETS CPU_RECOVERED "
           "CUDA_RECOVERED CANDIDATES SEARCH_CSV | audit SOURCE INPUT BRACKETS "
           "CPU_TRACE CUDA_TRACE CANDIDATE_CSV FIXTURE_CSV");
