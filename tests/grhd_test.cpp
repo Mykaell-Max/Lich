@@ -788,6 +788,65 @@ void adaptive_probe(const std::vector<Input>& inputs,
     }
 }
 
+// Diagnostic only: hold pressure at the independently computed stored-state
+// root rounded to binary64, then run the existing FP64 postprocessing on the
+// configured Kokkos execution space. This is not a recovery fallback.
+void adaptive_fixed(const std::vector<Input>& inputs,
+                    const std::vector<Output>& outputs,
+                    const char* reference_path) {
+  std::ifstream reference(reference_path);
+  require(bool(reference),"open adaptive fixed roots");
+  Kokkos::View<BenchInput*,lich::MemorySpace> device_in("adaptive_fixed_in",inputs.size());
+  Kokkos::View<Real*,lich::MemorySpace> device_p("adaptive_fixed_p",inputs.size());
+  Kokkos::View<gh::Primitive*,lich::MemorySpace> device_out("adaptive_fixed_out",inputs.size());
+  Kokkos::View<int*,lich::MemorySpace> device_status("adaptive_fixed_status",inputs.size());
+  auto host_in=Kokkos::create_mirror_view(device_in);
+  auto host_p=Kokkos::create_mirror_view(device_p);
+  for (std::size_t i=0;i<inputs.size();++i) {
+    int identifier=-1;
+    Real root=0.0;
+    require(bool(reference>>identifier>>root) && identifier==static_cast<int>(i)
+            && root>0.0 && std::isfinite(root),"ordered adaptive fixed roots");
+    const auto g=gh::prepare(inputs[i].metric);
+    require(g.status==gh::Status::ok,"adaptive fixed geometry");
+    host_in(i)={outputs[i].conserved,g.value,inputs[i].eos};
+    host_p(i)=root;
+  }
+  int extra=-1;
+  require(!(reference>>extra),"adaptive fixed root file length");
+  Kokkos::deep_copy(device_in,host_in);
+  Kokkos::deep_copy(device_p,host_p);
+  Kokkos::parallel_for("grhd_adaptive_fixed",
+      Kokkos::RangePolicy<lich::ExecutionSpace>(0,static_cast<int>(inputs.size())),
+      KOKKOS_LAMBDA(const int i) {
+    const auto in=device_in(i);
+    const auto& g=in.geometry;
+    const auto u=in.conserved;
+    const Real D=u.D/g.sqrt_gamma;
+    const Real tau=u.tau/g.sqrt_gamma;
+    Real S[3]{},raised[3]{};
+    for (int j=0;j<3;++j) S[j]=u.S[j]/g.sqrt_gamma;
+    for (int j=0;j<3;++j)
+      for (int k=0;k<3;++k) raised[j]+=g.inverse[j][k]*S[k];
+    const Real q=(D+tau)+device_p(i);
+    gh::Primitive result{};
+    result.p=device_p(i);
+    for (int j=0;j<3;++j) result.v[j]=raised[j]/q;
+    const Real v2=gh::velocity_squared(result,g);
+    result.rho=D*Kokkos::sqrt(1.0-v2);
+    device_out(i)=result;
+    device_status(i)=static_cast<int>(gh::validate(result,g,in.eos));
+  });
+  const auto result=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},device_out);
+  const auto status=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},device_status);
+  std::cout<<std::setprecision(17);
+  for (std::size_t i=0;i<inputs.size();++i)
+    std::cout<<"adaptive_fixed id="<<i<<" backend="<<lich::ExecutionSpace::name()
+             <<" status="<<status(i)<<" rho="<<result(i).rho
+             <<" p="<<result(i).p<<" v0="<<result(i).v[0]
+             <<" v1="<<result(i).v[1]<<" v2="<<result(i).v[2]<<'\n';
+}
+
 struct BenchOutput {
   int status, iterations;
   Real pressure;
@@ -1443,13 +1502,16 @@ int main(int argc, char** argv) {
         std::string(argv[1]) == "--adaptive-bench";
     const bool want_adaptive_probe = argc > 1 &&
         std::string(argv[1]) == "--adaptive-probe";
+    const bool want_adaptive_fixed = argc > 1 &&
+        std::string(argv[1]) == "--adaptive-fixed";
     const bool want_adaptive_unit = argc > 1 &&
         std::string(argv[1]) == "--adaptive-unit";
     require(argc == 1 || ((want_dump || want_jacobian || want_stress ||
             want_candidate_study || want_candidate_bench ||
             want_adaptive_study || want_adaptive_bench || want_adaptive_unit) && argc == 2) ||
-            ((want_candidate_probe || want_adaptive_probe) && argc == 3),
-            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt]");
+            ((want_candidate_probe || want_adaptive_probe ||
+              want_adaptive_fixed) && argc == 3),
+            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt|--adaptive-fixed ROOTS.txt]");
     if (want_jacobian) {
       print_jacobians();
       return 0;
@@ -1458,12 +1520,15 @@ int main(int argc, char** argv) {
       adaptive_unit();
       return 0;
     }
-    if (want_adaptive_study || want_adaptive_bench || want_adaptive_probe) {
+    if (want_adaptive_study || want_adaptive_bench || want_adaptive_probe ||
+        want_adaptive_fixed) {
       const auto adaptive_inputs=adaptive_fixtures();
       const auto adaptive_outputs=evaluate(adaptive_inputs);
       if (want_adaptive_study) adaptive_study(adaptive_inputs,adaptive_outputs);
       else if (want_adaptive_bench) adaptive_bench(adaptive_inputs,adaptive_outputs);
-      else adaptive_probe(adaptive_inputs,adaptive_outputs,argv[2]);
+      else if (want_adaptive_probe)
+        adaptive_probe(adaptive_inputs,adaptive_outputs,argv[2]);
+      else adaptive_fixed(adaptive_inputs,adaptive_outputs,argv[2]);
       return 0;
     }
     const auto inputs = fixtures();
