@@ -101,8 +101,13 @@ def inspect(row):
     if not tested:
         raise ValueError(f"no positive-pressure candidates for fixture {row['id']}")
     good = [item for item in tested if item["eos_reencode_high"]]
+    fp_good = [item for item in tested
+               if item["eos_reencode_python_fp64_stable"]]
     selected = (min(good, key=lambda item: item["pressure_root_relative"])
                 if good else min(tested, key=lambda item: item["eos_high"]))
+    selected_fp = (min(fp_good, key=lambda item: item["pressure_root_relative"])
+                   if fp_good else min(tested,
+                                       key=lambda item: item["eos_python_fp64_stable"]))
     only_pressure = next((item for item in tested
                           if item["offsets"] == "0,0,0,0"), None)
     return {
@@ -118,8 +123,21 @@ def inspect(row):
         "pressure_only_eos_reencode": (only_pressure["eos_reencode_high"]
                                        if only_pressure else False),
         "candidates_valid": len(tested), "candidates_eos_reencode": len(good),
+        "candidates_python_fp64_stable": len(fp_good),
         "candidates_all_three": sum(item["eos_reencode_high"] and
                                     item["root_relative_gate"] for item in tested),
+        "candidates_fp64_and_root": sum(
+            item["eos_reencode_python_fp64_stable"] and item["root_relative_gate"]
+            for item in tested),
+        "candidates_all_four": sum(
+            item["eos_reencode_high"] and
+            item["eos_reencode_python_fp64_stable"] and
+            item["root_relative_gate"] for item in tested),
+        "best_fp_offsets": selected_fp["offsets"],
+        "best_fp_eos": selected_fp["eos_python_fp64_stable"],
+        "best_fp_root_relative": selected_fp["pressure_root_relative"],
+        "best_fp_high_eos": selected_fp["eos_high"],
+        "best_fp_reencode": selected_fp["reencode_high"],
         "best_offsets": selected["offsets"],
         "best_rho": selected["rho"], "best_vx": selected["vx"],
         "best_vy": selected["vy"], "best_vz": selected["vz"],
@@ -148,9 +166,14 @@ def summarize(label, rows, path):
         print(f"M7 witness source={label} criterion={key} pass={passed}/{len(rows)}")
     print(f"M7 witness source={label} criterion=three_way_pass "
           f"count={sum(row['candidates_all_three'] > 0 for row in rows)}/{len(rows)}")
+    for key in ("candidates_python_fp64_stable", "candidates_fp64_and_root",
+                "candidates_all_four"):
+        print(f"M7 witness source={label} criterion={key}_exists "
+              f"count={sum(row[key] > 0 for row in rows)}/{len(rows)}")
     for key in ("baseline_eos_high", "pressure_only_root_relative",
                 "best_eos_high", "best_reencode_high",
-                "best_eos_python_fp64_stable", "best_root_relative"):
+                "best_eos_python_fp64_stable", "best_root_relative",
+                "best_fp_eos", "best_fp_root_relative"):
         worst = max(rows, key=lambda item: item[key])
         print(f"M7 witness source={label} metric={key} "
               f"maximum={worst[key]:.9e} id={worst['id']}")
@@ -159,13 +182,18 @@ def summarize(label, rows, path):
               f"candidates={row['candidates_valid']} "
               f"eos_reencode={row['candidates_eos_reencode']} "
               f"all_three={row['candidates_all_three']} "
+              f"fp64_stable={row['candidates_python_fp64_stable']} "
+              f"all_four={row['candidates_all_four']} "
               f"pressure_only_eos={row['pressure_only_eos_high']:.9e} "
               f"pressure_only_root={row['pressure_only_root_relative']:.9e} "
               f"best_offsets={row['best_offsets']} "
               f"best_eos={row['best_eos_high']:.9e} "
               f"best_reencode={row['best_reencode_high']:.9e} "
               f"best_root={row['best_root_relative']:.9e} "
-              f"best_python_fp64_stable_eos={row['best_eos_python_fp64_stable']:.9e}")
+              f"best_python_fp64_stable_eos={row['best_eos_python_fp64_stable']:.9e} "
+              f"best_fp_offsets={row['best_fp_offsets']} "
+              f"best_fp_eos={row['best_fp_eos']:.9e} "
+              f"best_fp_root={row['best_fp_root_relative']:.9e}")
 
 
 def main():

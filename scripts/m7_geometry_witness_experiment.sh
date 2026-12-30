@@ -7,7 +7,7 @@ test -z "$(git status --porcelain)"
 printf 'REVISION=%s DIAGNOSTIC_ONLY=YES\n' "$revision"
 
 source_dir=build/m7-recovery-adaptive
-out=build/m7-geometry-witness
+out=build/m7-geometry-witness-full
 mkdir -p "$out"
 printf '%s\n' \
   'bc706158e2f7e926ff578a201ed711ebb2ecb55bc51ae79a56eb1c6b4fe972cf  build/m7-recovery-adaptive/cpu-study.txt' \
