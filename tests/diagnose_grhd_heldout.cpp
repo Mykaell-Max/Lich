@@ -30,6 +30,7 @@ namespace ab = lich::diagnostic::ablation;
 constexpr int stratum_size = 2048;
 constexpr std::uint64_t sample_seed = 0x4c696368204d3755ull;  // D055
 constexpr std::uint64_t fresh_seed = 0x4c696368204d3756ull;   // D056
+constexpr std::uint64_t replica_seed = 0x4c696368204d3757ull; // D060
 
 struct Stored {
   gh::Densitized u;
@@ -334,6 +335,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "sample" && argc == 3) sample(argv[2], sample_seed);
     else if (mode == "sample-fresh" && argc == 3) sample(argv[2], fresh_seed);
+    else if (mode == "sample-replica" && argc == 3) sample(argv[2], replica_seed);
     else if (mode == "ablate" && argc == 4) ablate(argv[2], argv[3]);
     else if (mode == "recover" && argc == 4) recover(argv[2], argv[3]);
     else if (mode == "bench" && argc == 3)
@@ -341,7 +343,8 @@ int main(int argc, char** argv) {
     else if (mode == "bench-ablation" && argc == 3)
       bench(argv[2], {production, tau_inv, regrouped});
     else throw std::runtime_error(
-        "usage: sample OUTPUT | sample-fresh OUTPUT | recover INPUT OUTPUT | "
+        "usage: sample OUTPUT | sample-fresh OUTPUT | sample-replica OUTPUT | "
+        "recover INPUT OUTPUT | "
         "ablate INPUT OUTPUT | bench ORIGINAL_INPUT | "
         "bench-ablation ORIGINAL_INPUT");
     return 0;
