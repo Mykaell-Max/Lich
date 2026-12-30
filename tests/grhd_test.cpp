@@ -72,10 +72,11 @@ BracketTrace trace_bracket(gh::Densitized weighted, const gh::Geometry& g,
   if (D > scale) scale = D;
   if (magnitude > scale) scale = magnitude;
   const Real d = D/scale, e = E/scale, s = magnitude/scale;
+  const Real t = weighted.tau/g.sqrt_gamma/scale;
   const Real a = (eos.gamma-1.0)/eos.gamma;
   Real low = 0.0, high = 1.0;
-  const Real f_low = sh::pressure_residual(low,d,e,s,0.0,0.0,a);
-  const Real f_high = sh::pressure_residual(high,d,e,s,0.0,0.0,a);
+  const Real f_low = sh::pressure_residual(low,d,e,t,s,0.0,0.0,a);
+  const Real f_high = sh::pressure_residual(high,d,e,t,s,0.0,0.0,a);
   if (!Kokkos::isfinite(f_low) || !Kokkos::isfinite(f_high) ||
       !(f_low < 0.0 && f_high > 0.0))
     return {low,high,scale,0.0,0,1};
@@ -84,14 +85,14 @@ BracketTrace trace_bracket(gh::Densitized weighted, const gh::Geometry& g,
   for (; iteration < 120; ++iteration) {
     x = low + 0.5*(high-low);
     if (x == low || x == high) break;
-    f = sh::pressure_residual(x,d,e,s,0.0,0.0,a);
+    f = sh::pressure_residual(x,d,e,t,s,0.0,0.0,a);
     if (!Kokkos::isfinite(f))
       return {low,high,scale,x*scale,iteration+1,3};
     if (f < 0.0) low = x;
     else high = x;
   }
   if (iteration == 120) return {low,high,scale,x*scale,iteration,2};
-  f = sh::pressure_residual(x,d,e,s,0.0,0.0,a);
+  f = sh::pressure_residual(x,d,e,t,s,0.0,0.0,a);
   if (!Kokkos::isfinite(f) || Kokkos::fabs(f) > 1e-12*(e+x))
     return {low,high,scale,x*scale,iteration,3};
   return {low,high,scale,x*scale,iteration,0};
@@ -1477,6 +1478,41 @@ void device_invalid_tests() {
             "device invalid geometry or state status");
 }
 
+// Stored conserved states and the primitives returned for them, bit exact, for
+// the certified EOS gate (scripts/m7_certified_eos_gate.sh).
+void export_recovery(const std::vector<Input>& inputs,
+                     const std::vector<Output>& outputs, const char* states_path,
+                     const char* tuples_path) {
+  std::ofstream states(states_path), tuples(tuples_path);
+  require(bool(states) && bool(tuples), "open recovery export");
+  states << std::hexfloat;
+  tuples << std::hexfloat;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const auto& out = outputs[i];
+    const auto g = gh::prepare(inputs[i].metric);
+    require(g.status == gh::Status::ok && out.metric_status == 0 &&
+            out.state_status == 0 && out.recovery_status == 0,
+            "exported fixture status");
+    states << i << ' ' << inputs[i].eos.gamma << ' ' << g.value.sqrt_gamma
+           << ' ' << out.conserved.D;
+    for (double x : out.conserved.S) states << ' ' << x;
+    states << ' ' << out.conserved.tau;
+    for (const auto& row : inputs[i].metric.gamma)
+      for (double x : row) states << ' ' << x;
+    for (const auto& row : g.value.inverse)
+      for (double x : row) states << ' ' << x;
+    states << '\n';
+    tuples << i << " returned " << out.recovered.rho;
+    for (double x : out.recovered.v) tuples << ' ' << x;
+    tuples << ' ' << out.recovered.p << '\n';
+  }
+  states.flush();
+  tuples.flush();
+  require(bool(states) && bool(tuples), "write recovery export");
+  std::cout << "M7 Stage A export backend=" << lich::ExecutionSpace::name()
+            << " fixtures=" << inputs.size() << '\n';
+}
+
 void dump(const std::vector<Input>& inputs, const std::vector<Output>& outputs) {
   std::cout << std::setprecision(17);
   for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -1597,13 +1633,15 @@ int main(int argc, char** argv) {
         std::string(argv[1]) == "--adaptive-cross";
     const bool want_adaptive_unit = argc > 1 &&
         std::string(argv[1]) == "--adaptive-unit";
-    require(argc == 1 || ((want_dump || want_jacobian || want_stress ||
+    const bool want_export = argc == 4 &&
+        std::string(argv[1]) == "--export-recovery";
+    require(argc == 1 || want_export || ((want_dump || want_jacobian || want_stress ||
             want_candidate_study || want_candidate_bench ||
             want_adaptive_study || want_adaptive_bench || want_adaptive_unit) && argc == 2) ||
             ((want_candidate_probe || want_adaptive_probe ||
               want_adaptive_fixed) && argc == 3) ||
             (want_adaptive_cross && argc == 4),
-            "usage: lich_grhd_test [--dump|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt|--adaptive-fixed ROOTS.txt|--adaptive-cross INPUT.txt SOURCE_LABEL]");
+            "usage: lich_grhd_test [--dump|--export-recovery STATES TUPLES|--jacobian|--stress-diagnostics|--candidate-study|--candidate-bench|--candidate-probe ROOTS.txt|--adaptive-unit|--adaptive-study|--adaptive-bench|--adaptive-probe ROOTS.txt|--adaptive-fixed ROOTS.txt|--adaptive-cross INPUT.txt SOURCE_LABEL]");
     if (want_jacobian) {
       print_jacobians();
       return 0;
@@ -1639,6 +1677,10 @@ int main(int argc, char** argv) {
     }
     if (want_candidate_probe) {
       candidate_probe(inputs,outputs,argv[2]);
+      return 0;
+    }
+    if (want_export) {
+      export_recovery(inputs,outputs,argv[2],argv[3]);
       return 0;
     }
     if (want_stress) {
@@ -1844,8 +1886,13 @@ int main(int argc, char** argv) {
             std::abs(longitudinal.value.plus -
                 (0.8*inertial.value.plus-0.2)/1.5) <= 1e-12,
             "coordinate transformed characteristic speeds");
-    require(max_stress_eos_residual <= 1e-10,
-            "frozen pressure-relative EOS residual for stress fixtures");
+    // In cold stress states this literal binary64 value can be dominated by
+    // its own rounding. It is reported here; the pressure-relative 1e-10 limit
+    // is enforced on all fixtures by scripts/m7_certified_eos_gate.sh (D061).
+    std::cout << "M7 Stage A literal_stress_eos=" << std::setprecision(17)
+              << max_stress_eos_residual << " at_most_1e-10="
+              << (max_stress_eos_residual <= 1e-10 ? "YES" : "NO")
+              << " certified_eos_gate=SEPARATE\n";
     if (want_dump) dump(inputs, outputs);
     std::cout << "M7 Stage A backend=" << lich::ExecutionSpace::name()
               << " fixtures=" << inputs.size() << std::setprecision(17)

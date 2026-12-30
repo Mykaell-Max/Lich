@@ -128,14 +128,17 @@ Result<Conserved> to_conserved(Primitive p, GammaLaw eos) {
   return {Status::ok, u};
 }
 
+// Gamma-law pressure residual in scaled variables, with e=d+t and
+// w=sqrt(1-v^2): q(1-v^2)-d w = t+x-q v^2+d v^2/(1+w). The right-hand side
+// keeps the energy t and avoids cancelling two terms close to d in cold gas.
 KOKKOS_INLINE_FUNCTION
-Real pressure_residual(Real x, Real d, Real e, Real sx, Real sy, Real sz,
-                       Real a) {
+Real pressure_residual(Real x, Real d, Real e, Real t, Real sx, Real sy,
+                       Real sz, Real a) {
   const Real q = e + x;
   const Real v2 = (sx / q) * (sx / q) + (sy / q) * (sy / q) +
                   (sz / q) * (sz / q);
   const Real w_inv = Kokkos::sqrt(1.0 - v2);
-  return x - a * (q * (1.0 - v2) - d * w_inv);
+  return x - a * (((t - q * v2) + d * (v2 / (1.0 + w_inv))) + x);
 }
 
 // R4 section 9.2, equations (73)-(77); R6 section 2, equation (5).
@@ -157,14 +160,14 @@ Recovery recover(Conserved u, GammaLaw eos) {
   if (Kokkos::fabs(u.Sx) > scale) scale = Kokkos::fabs(u.Sx);
   if (Kokkos::fabs(u.Sy) > scale) scale = Kokkos::fabs(u.Sy);
   if (Kokkos::fabs(u.Sz) > scale) scale = Kokkos::fabs(u.Sz);
-  const Real d = u.D / scale, e = E / scale;
+  const Real d = u.D / scale, e = E / scale, t = u.tau / scale;
   const Real sx = u.Sx / scale, sy = u.Sy / scale, sz = u.Sz / scale;
   const Real s2 = sx * sx + sy * sy + sz * sz;
   if (!(e > Kokkos::sqrt(d * d + s2))) return failed;
   const Real a = (eos.gamma - 1.0) / eos.gamma;
   Real low = 0.0, high = 1.0;
-  const Real f_low = pressure_residual(low, d, e, sx, sy, sz, a);
-  const Real f_high = pressure_residual(high, d, e, sx, sy, sz, a);
+  const Real f_low = pressure_residual(low, d, e, t, sx, sy, sz, a);
+  const Real f_high = pressure_residual(high, d, e, t, sx, sy, sz, a);
   if (!Kokkos::isfinite(f_low) || !Kokkos::isfinite(f_high))
     return {Status::arithmetic_failure, {}, 0, 0.0};
   if (!(f_low < 0.0)) return {Status::pressure_boundary, {}, 0, Kokkos::fabs(f_low)};
@@ -174,14 +177,14 @@ Recovery recover(Conserved u, GammaLaw eos) {
   for (; iteration < 120; ++iteration) {
     x = low + 0.5 * (high - low);
     if (x == low || x == high) break;
-    f = pressure_residual(x, d, e, sx, sy, sz, a);
+    f = pressure_residual(x, d, e, t, sx, sy, sz, a);
     if (!Kokkos::isfinite(f))
       return {Status::arithmetic_failure, {}, iteration + 1, 0.0};
     if (f < 0.0) low = x;
     else high = x;
   }
   if (iteration == 120) return {Status::no_convergence, {}, iteration, Kokkos::fabs(f)};
-  f = pressure_residual(x, d, e, sx, sy, sz, a);
+  f = pressure_residual(x, d, e, t, sx, sy, sz, a);
   if (!Kokkos::isfinite(f) || Kokkos::fabs(f) > 1e-12 * (e + x))
     return {Status::no_convergence, {}, iteration, Kokkos::fabs(f)};
   const Real q = e + x;

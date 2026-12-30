@@ -2115,6 +2115,82 @@ void apply_conditioning(const std::string& dataset, const std::string& kind,
   report("C4", true, by_literature[regrouped].value <= conditioned_factor);
 }
 
+// ---------------------------------------------------------------------------
+// Certified Stage A EOS gate (D061)
+// ---------------------------------------------------------------------------
+
+constexpr int gate_count = 262;
+
+// Judges the tuples named `subject`: every fixture must be returned once and
+// have a certified upper bound of R_EOS at most 1e-10. The literal binary64
+// residual, root and re-encoding errors are reported only.
+bool eos_gate(const std::string& backend, const char* input, const char* tuples,
+              const std::string& subject) {
+  const auto stored = read_inputs(input, gate_count);
+  std::map<int, Primitive> returned;
+  for (const Labelled& row : read_candidates(tuples, gate_count))
+    if (row.label == subject)
+      require(returned.emplace(row.id, row.p).second, "unique returned tuple");
+  const std::string head = "M7 eos_gate backend="+backend+" tuples="+subject;
+  int pass = 0, fail = 0, inconclusive = 0, missing = 0, literal_fail = 0;
+  int encode_fail = 0, root_above = 0;
+  double worst = 0.0;
+  int worst_id = -1;
+  std::string disagreements;
+  for (int i = 0; i < gate_count; ++i) {
+    const auto row = returned.find(i);
+    if (row == returned.end()) {
+      ++missing;
+      continue;
+    }
+    const State s = prepare(stored[i]);
+    Bracket root{};
+    require(find_bracket(s, root), "positive pressure root");
+    const Certified c = certify(row->second, s, root, encode_limit(i));
+    double literal = 0.0;
+    bool literal_pass = true;
+    for (int variant = 0; variant < 4; ++variant) {
+      double t[eos_fields];
+      eos_sequence<Native>(row->second, stored[i], variant, t);
+      literal_pass = literal_pass && t[26] <= eos_limit;
+      literal = std::max(literal, t[26]);
+    }
+    const Verdict verdict = c.physical ? c.eos_verdict : Verdict::fail;
+    pass += verdict == Verdict::pass;
+    fail += verdict == Verdict::fail;
+    inconclusive += verdict == Verdict::inconclusive;
+    literal_fail += !literal_pass;
+    encode_fail += !c.physical || c.encode_verdict != Verdict::pass;
+    root_above += !c.physical || c.root_verdict != Verdict::pass;
+    if ((verdict == Verdict::pass) != literal_pass)
+      disagreements += " "+std::to_string(i);
+    if (!c.physical) {
+      std::cout << head << " fixture=" << i << " physical=NO\n";
+      continue;
+    }
+    const double eos = rounded(c.eos.hi, MPFR_RNDU);
+    if (worst_id < 0 || eos > worst) {
+      worst = eos;
+      worst_id = i;
+    }
+    if (i >= 258 || verdict != Verdict::pass || !literal_pass)
+      std::cout << head << " fixture=" << i << std::setprecision(6)
+                << " certified_eos=" << eos << " verdict=" << name(verdict)
+                << " literal_eos=" << literal << " root="
+                << rounded(c.root.hi, MPFR_RNDU) << " reencode="
+                << rounded(c.encode.hi, MPFR_RNDU) << '\n';
+  }
+  const bool accepted = pass == gate_count;
+  std::cout << head << " fixtures=" << gate_count << " limit=1e-10 pass=" << pass
+            << " fail=" << fail << " inconclusive=" << inconclusive
+            << " missing=" << missing << " max_certified_eos=" << worst << '@'
+            << worst_id << " reported_only: literal_above=" << literal_fail
+            << " root_above_1e-10=" << root_above << " reencode_above="
+            << encode_fail << " disagreements=[" << disagreements << " ]"
+            << " GATE=" << (accepted ? "PASS" : "FAIL") << '\n';
+  return accepted;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2126,6 +2202,8 @@ int main(int argc, char** argv) {
     if (mode == "self-test" && argc == 2) {
       self_test();
       std::cout << "M7 joint self_test=PASS mpfr=" << mpfr_get_version() << '\n';
+    } else if (mode == "eos-gate" && argc == 6) {
+      if (!eos_gate(argv[2], argv[3], argv[4], argv[5])) return 3;
     } else if (mode == "generate" && argc == 8) {
       generate(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } else if (mode == "audit" && argc == 9) {
@@ -2142,7 +2220,7 @@ int main(int argc, char** argv) {
       validate_heldout(argv[2], argv[3], argv[4], argv[5], argv[6]);
     } else {
       throw std::runtime_error(
-          "usage: self-test | conditioning DATASET fixtures|sample INPUT "
+          "usage: self-test | eos-gate BACKEND STATES TUPLES LABEL | conditioning DATASET fixtures|sample INPUT "
           "OPENMP_RECOVERED CUDA_RECOVERED CSV | cause SAMPLE INPUT OPENMP_RECOVERED "
           "CUDA_RECOVERED CSV | predict INPUT PREDICTIONS | validate INPUT "
           "PREDICTIONS OPENMP_RECOVERED CUDA_RECOVERED CSV | forms SOURCE INPUT BRACKETS CPU_TRACE CUDA_TRACE "

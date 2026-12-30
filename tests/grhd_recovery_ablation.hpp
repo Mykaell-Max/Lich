@@ -1,9 +1,11 @@
 #pragma once
 
 #include "grhd_recovery_candidates.hpp"
+#include "srhd_recovery_baseline.hpp"
 
-// Diagnostic only (D056): copies of the production pressure recovery that each
+// Diagnostic only (D056): copies of the pre-D061 pressure recovery that each
 // change one stated part, to locate the source of avoidable pressure error.
+// `replica` keeps the old residual; production now uses the regrouped one.
 // No production solver includes this file.
 namespace lich::diagnostic::ablation {
 
@@ -16,7 +18,8 @@ template <Variant V>
 KOKKOS_INLINE_FUNCTION
 Real residual(Real x, const Terms& u) {
   if constexpr (V == Variant::replica || V == Variant::unscaled) {
-    return srhd::pressure_residual(x, u.d, u.e, u.s, 0.0, 0.0, u.a);
+    return baseline::LegacyResidual::evaluate(x, u.d, u.e, u.t, u.s, 0.0, 0.0,
+                                              u.a);
   } else {
     const Real q = u.e+x;
     const Real v2 = (u.s/q)*(u.s/q);

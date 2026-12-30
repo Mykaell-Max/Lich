@@ -4,7 +4,8 @@
 
 // Diagnostic baseline: the pressure recovery of include/lich/srhd.hpp at
 // revision 96a75c6, copied statement by statement with the residual as a
-// parameter. It keeps the pre-change behaviour available for comparison.
+// parameter. LegacyResidual is the behaviour before D061; RegroupedResidual
+// must match current production.
 // No production solver includes this file.
 namespace lich::diagnostic::baseline {
 
