@@ -20,10 +20,16 @@ printf '%s  %s\n' \
   355c4d4ee33984eae09a422773f84b118db65a0ac7e64a83cf991b94a6255164 "$out/fresh-cause.csv" \
   | sha256sum --check
 
-printf 'CPU_BINARY_FMA_INSTRUCTIONS='
-objdump -d build/morgoth-cpu-release/lich_grhd_heldout \
-  | awk '/vfn?m(add|sub)/ {n++} END {print n+0}'
 python3 -B tests/analyze_grhd_recovery_cause.py "$out" | tee "$out/followup.txt"
 sha256sum "$out/followup.txt"
+
+# Absolute path: another tool named objdump may come first in PATH.
+if test -x /usr/bin/objdump; then
+  /usr/bin/objdump -d build/morgoth-cpu-release/lich_grhd_heldout > "$out/cpu-disassembly.s"
+  awk '/vfn?m(add|sub)/ {n++} END {print "CPU_BINARY_FMA_INSTRUCTIONS=" n+0}' \
+    "$out/cpu-disassembly.s"
+else
+  printf 'CPU_BINARY_FMA_INSTRUCTIONS=NOT_MEASURED\n'
+fi
 test -z "$(git status --porcelain)"
 printf 'GIT_STATUS=CLEAN REVISION=%s\n' "$revision"
