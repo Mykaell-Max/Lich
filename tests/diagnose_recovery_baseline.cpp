@@ -2,6 +2,8 @@
 //  1. production recovery against the preserved baseline, bit for bit;
 //  2. legacy against regrouped residual: statuses and iterations.
 // States with a changed status are written for exact rational classification.
+// Mode "admissibility" (D062) writes every state rejected by either form, and
+// every 16th accepted one, for tests/analyze_admissibility.py.
 #include "srhd_recovery_baseline.hpp"
 
 #include <algorithm>
@@ -24,10 +26,14 @@ namespace sh = lich::srhd;
 namespace bl = lich::diagnostic::baseline;
 
 constexpr std::uint64_t seed = 0x4c69636820443630ull;
+constexpr std::uint64_t edge_seed = 0x4c69636820443632ull;  // D062
 constexpr int group_size = 65536;
 constexpr int group_count = 5;
-const char* const group_names[group_count]{
-    "ordinary", "cold", "extreme_scale", "near_guard", "high_lorentz"};
+// The last group is used only by "admissibility": the hardest corner of the
+// tested domain, p/rho in [1e-10,1e-9] and W v in [10,50].
+const char* const group_names[group_count+1]{
+    "ordinary", "cold", "extreme_scale", "near_guard", "high_lorentz",
+    "domain_edge"};
 constexpr int status_count = 9;
 const char* const status_names[status_count]{
     "ok", "nonfinite_input", "invalid_eos", "invalid_primitive",
@@ -54,8 +60,8 @@ struct Kernel {
   }
 };
 
-std::vector<Input> generate() {
-  std::mt19937_64 random(seed);
+std::vector<Input> generate(std::uint64_t start, int first, int last) {
+  std::mt19937_64 random(start);
   const auto uniform = [&random](double low, double high) {
     return low+(high-low)*(static_cast<double>(random() >> 11)*0x1p-53);
   };
@@ -63,7 +69,7 @@ std::vector<Input> generate() {
     return std::pow(10.0, uniform(low, high));
   };
   std::vector<Input> states;
-  for (int group = 0; group < group_count; ++group)
+  for (int group = first; group < last; ++group)
     for (int n = 0; n < group_size; ++n) {
       const double gamma = uniform(1.1, 2.0);
       double z = power(-3.0, 1.7), rho = power(-6.0, 6.0), ratio = power(-10.0, 2.0);
@@ -76,6 +82,9 @@ std::vector<Input> generate() {
         ratio = power(-8.0, 2.0);
       } else if (group == 4) {
         z = power(1.0, 4.0);
+      } else if (group == group_count) {
+        z = power(1.0, std::log10(50.0));
+        ratio = power(-10.0, -9.0);
       }
       double direction[3]{}, length2 = 0.0;
       for (double& x : direction) { x = uniform(-1.0, 1.0); length2 += x*x; }
@@ -118,10 +127,7 @@ Differences compare(const Output& row, bool regrouped) {
           !same(a.value.rho, b.value.rho)};
 }
 
-void run(const std::string& expected, const char* path) {
-  if (expected != "legacy" && expected != "regrouped")
-    throw std::runtime_error("expected residual must be legacy or regrouped");
-  const auto states = generate();
+Kokkos::View<Output*, Kokkos::HostSpace> evaluate(const std::vector<Input>& states) {
   const int count = static_cast<int>(states.size());
   InputView in("baseline_in", count);
   OutputView out("baseline_out", count);
@@ -133,7 +139,47 @@ void run(const std::string& expected, const char* path) {
   Kokkos::parallel_for("legacy", range, Kernel<1>{in, out});
   Kokkos::parallel_for("regrouped", range, Kernel<2>{in, out});
   Kokkos::fence();
-  const auto rows = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, out);
+  Kokkos::View<Output*, Kokkos::HostSpace> rows("baseline_rows", count);
+  const auto mirror = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, out);
+  for (int i = 0; i < count; ++i) rows(i) = mirror(i);
+  return rows;
+}
+
+void admissibility(const char* path) {
+  auto states = generate(seed, 0, group_count);
+  for (const Input& in : generate(edge_seed, group_count, group_count+1))
+    states.push_back(in);
+  const auto rows = evaluate(states);
+  std::ofstream stream(path);
+  if (!stream) throw std::runtime_error("open admissibility output");
+  int written = 0;
+  for (int i = 0; i < static_cast<int>(states.size()); ++i) {
+    const sh::Recovery& a = rows(i).legacy;
+    const sh::Recovery& b = rows(i).production;
+    if (a.status == sh::Status::ok && b.status == sh::Status::ok && i%16 != 0)
+      continue;
+    ++written;
+    const Input& s = states[i];
+    stream << std::dec << i << ' ' << group_names[i/group_size] << std::hexfloat
+           << ' ' << s.eos.gamma << ' ' << s.u.D << ' ' << s.u.Sx << ' ' << s.u.Sy
+           << ' ' << s.u.Sz << ' ' << s.u.tau << ' '
+           << status_names[static_cast<int>(a.status)] << ' '
+           << status_names[static_cast<int>(b.status)] << std::dec << ' '
+           << a.iterations << ' ' << b.iterations << std::hexfloat << ' '
+           << a.value.p << ' ' << b.value.p << '\n';
+  }
+  stream.flush();
+  if (!stream) throw std::runtime_error("write admissibility output");
+  std::cout << "M7 admissibility backend=" << lich::ExecutionSpace::name()
+            << " states=" << states.size() << " written=" << written << '\n';
+}
+
+void run(const std::string& expected, const char* path) {
+  if (expected != "legacy" && expected != "regrouped")
+    throw std::runtime_error("expected residual must be legacy or regrouped");
+  const auto states = generate(seed, 0, group_count);
+  const int count = static_cast<int>(states.size());
+  const auto rows = evaluate(states);
 
   const std::string head = std::string("M7 baseline backend=")+
                            lich::ExecutionSpace::name();
@@ -211,8 +257,9 @@ int main(int argc, char** argv) {
   Kokkos::ScopeGuard guard(argc, argv);
   try {
     if (argc != 3)
-      throw std::runtime_error("usage: lich_recovery_baseline legacy|regrouped CHANGED_OUTPUT");
-    run(argv[1], argv[2]);
+      throw std::runtime_error("usage: lich_recovery_baseline legacy|regrouped|admissibility OUTPUT");
+    if (std::string(argv[1]) == "admissibility") admissibility(argv[2]);
+    else run(argv[1], argv[2]);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "M7 baseline ERROR: " << error.what() << '\n';
